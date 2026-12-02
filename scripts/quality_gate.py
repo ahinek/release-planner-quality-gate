@@ -19,6 +19,7 @@ from scripts.checks import (
     instantiate_checks,
     compute_verdict,
     compute_fpdor_score,
+    FPDOR_TOTAL_COUNT,
     CheckResult,
 )
 import scripts.checks.hard_checks  # noqa: F401 — registers check types
@@ -38,10 +39,6 @@ from scripts.checks.hard_checks import (
     CHILD_EPICS_ATTR,
     preview_child_keys,
 )
-from scripts.rice_invoker import (
-    generate_rice_scores,
-    write_rice_to_jira,
-)
 from scripts.fpdor_severity import check_severity_label, sort_checks_for_display
 from scripts.release_calendar import resolve_discovery_target_versions
 
@@ -56,6 +53,37 @@ def load_config(path=None):
     path = path or CONFIG_PATH
     with open(path) as f:
         return yaml.safe_load(f)
+
+
+ACTIVE_CHECK_NAMES = (
+    "has_pm",
+    "has_target_version",
+    "has_release_type",
+    "has_delivery_owner",
+    "has_sign_off",
+    "has_docs_impact",
+    "has_fix_version",
+)
+
+
+def validate_active_checks(config):
+    """Fail fast unless the active gate exactly matches the agreed seven."""
+    active = config.get("checks", {}).get("hard_checks") or []
+    names = [c.get("name") for c in active]
+    if len(active) != FPDOR_TOTAL_COUNT:
+        raise ValueError(
+            f"QG1 requires exactly {FPDOR_TOTAL_COUNT} active checks; "
+            f"found {len(active)}"
+        )
+    if len(set(names)) != len(names):
+        raise ValueError("QG1 active check names must be unique")
+    if set(names) != set(ACTIVE_CHECK_NAMES):
+        missing = sorted(set(ACTIVE_CHECK_NAMES) - set(names))
+        unexpected = sorted(set(names) - set(ACTIVE_CHECK_NAMES))
+        raise ValueError(
+            "QG1 active check set does not match the agreed seven "
+            f"(missing={missing}, unexpected={unexpected})"
+        )
 
 
 def _scope_clause(scope: dict) -> str:
@@ -128,7 +156,7 @@ def build_jql(config, as_of=None):
 
 def collect_required_fields(config):
     """Gather all Jira field names needed by the configured checks."""
-    fields = {"key", "summary", "labels", "priority", "assignee"}
+    fields = {"key", "summary", "labels", "assignee"}
     for check_cfg in config.get("checks", {}).get("hard_checks", []):
         for f in check_cfg.get("fields", []):
             fields.add(f)
@@ -142,9 +170,6 @@ def collect_required_fields(config):
             fields.add("labels")
             fields.add("components")
             fields.add("description")
-    rice = config.get("rice_fields", {})
-    for field_id in rice.values():
-        fields.add(field_id)
     return sorted(fields)
 
 
@@ -263,17 +288,20 @@ def apply_verdict_label(server, user, token, issue_key, current_labels,
 
 
 CHECK_LABELS = {
+    # Active seven
+    "has_pm": "Product Manager",
+    "has_target_version": "Target Version",
+    "has_release_type": "Release Type",
+    "has_delivery_owner": "Assignee (Delivery Owner)",
+    "has_sign_off": "Feature Human Signoff",
+    "has_docs_impact": "Product Documentation Required",
+    "has_fix_version": "Fix Version",
+    # Retired checks retained for reference/restoration
     "has_rice": "RICE Score",
     "has_priority": "Priority",
-    "has_pm": "Product Manager",
-    "has_delivery_owner": "Delivery Owner",
-    "has_sign_off": "Human Sign-off",
     "has_rubric_pass": "Strategy Rubric Pass",
     "has_components": "Components",
-    "has_release_type": "Release Type",
-    "has_docs_impact": "Docs Impact",
     "has_docs_required": "Product Docs Required",  # legacy alias
-    "has_target_version": "Target Version",
     "has_child_epics": "Child Epics",
     "has_requirements_clarity": "Requirements Clarity",
     "has_acceptance_criteria": "Acceptance Criteria",
@@ -292,6 +320,7 @@ FIELD_FRIENDLY_NAMES = {
     "customfield_10665": "Product Documentation Required",
     "customfield_10855": "Target Version",
     "customfield_10469": "Product Manager",
+    "fixVersions": "Fix Version",
     "priority": "Priority",
     "assignee": "Assignee",
     "components": "Components",
@@ -333,13 +362,20 @@ def _extract_field_detail(issue, check_name):
         comps = f.get("components", [])
         names = ", ".join(c.get("name", "?") for c in comps) if comps else "none"
         return f"{docs}; components: {names}"
-    if check_name == "has_target_version":
-        tv = f.get("customfield_10855", [])
-        if isinstance(tv, list):
-            return ", ".join(v.get("name", "?") for v in tv) if tv else "?"
-        if isinstance(tv, dict):
-            return tv.get("name", "?")
-        return str(tv or "?")
+    if check_name in ("has_target_version", "has_fix_version"):
+        field_name = (
+            "customfield_10855" if check_name == "has_target_version"
+            else "fixVersions"
+        )
+        versions = f.get(field_name, [])
+        if isinstance(versions, list):
+            return (
+                ", ".join(v.get("name", "?") for v in versions)
+                if versions else "?"
+            )
+        if isinstance(versions, dict):
+            return versions.get("name", "?")
+        return str(versions or "?")
     if check_name == "has_child_epics":
         children = issue.get(CHILD_EPICS_ATTR) or []
         if not children:
@@ -416,15 +452,10 @@ def build_gate_comment(issue, check_results, verdict, label_config,
     lines.append("Checks ordered by importance (critical first).")
     lines.append("")
 
-    issue_labels = issue.get("fields", {}).get("labels", [])
-    has_auto_rice = "rp-qg1-auto-rice" in issue_labels
-
     lines.append("| Check | Importance | Status | Details |")
     lines.append("|-------|------------|--------|---------|")
     for r in sort_checks_for_display(check_results):
         check_label = CHECK_LABELS.get(r.name, r.name)
-        if r.name == "has_rice" and has_auto_rice:
-            check_label = "RICE Score (Auto-generated)"
         if r.not_applicable:
             status_icon = "N/A"
             detail = r.details
@@ -768,13 +799,14 @@ def main(argv=None):
         help="Evaluate a single issue (e.g., RHAISTRAT-1745)")
     parser.add_argument(
         "--dry-run", action="store_true",
-        help="Generate RICE recommendations but write NOTHING to Jira")
+        help="Evaluate the gate but write NOTHING to Jira")
     parser.add_argument(
         "--config", metavar="PATH",
         help="Path to pipeline-settings.yaml (default: config/pipeline-settings.yaml)")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
+    validate_active_checks(config)
     server, user, token = require_env()
     verify_credentials(server, user, token)
 
@@ -822,10 +854,8 @@ def main(argv=None):
         sys.exit(4)
 
     print(f"Found {len(issues)} issue(s) to evaluate.")
-    enrich_issues_with_child_epics(issues, config, server, user, token)
 
     checks = instantiate_checks(config["checks"]["hard_checks"])
-    fields = collect_required_fields(config)
     results_by_issue = {}
 
     for issue in issues:
@@ -833,78 +863,10 @@ def main(argv=None):
         results = evaluate_issue(issue, checks)
         results_by_issue[key] = results
 
-    # Auto-fix: generate RICE for issues missing it (capped per batch).
-    needs_rice = [
-        key for key, results in results_by_issue.items()
-        if any(r.name == "has_rice" and not r.passed and r.auto_fixable
-               for r in results)
-    ]
-    rice_cfg = config.get("rice_scorer") or {}
-    max_auto = rice_cfg.get("max_auto_fix")
-    if max_auto is not None and len(needs_rice) > int(max_auto):
-        print(
-            f"\nAuto-RICE capped at {max_auto} of {len(needs_rice)} "
-            f"missing-RICE issue(s); remainder stay fail until a later run."
-        )
-        needs_rice = needs_rice[: int(max_auto)]
-
-    rice_generated = {}
-    if needs_rice:
-        timeout = rice_cfg.get("timeout_seconds", 300)
-        print(f"\nGenerating RICE for {len(needs_rice)} issue(s)...")
-        rice_result = generate_rice_scores(needs_rice, timeout=timeout)
-
-        rice_written = []
-        for rec in rice_result.succeeded:
-            rice_generated[rec.ticket] = rec
-            if args.dry_run:
-                continue
-            try:
-                print(f"  Writing RICE to Jira for {rec.ticket}...")
-                write_rice_to_jira(rec, server, user, token)
-                rice_written.append(rec)
-            except Exception as exc:
-                # Isolate per-ticket failures so one RICE write cannot abort
-                # the run before artifacts / gate labels are produced.
-                print(
-                    f"  {rec.ticket}: RICE write failed: {exc}",
-                    file=sys.stderr,
-                )
-
-        # Re-fetch and re-evaluate issues that got RICE written.
-        # Description signals are deterministic from the description field;
-        # do not re-scan after RICE (RICE does not change description).
-        if rice_written:
-            print(f"\nRe-evaluating {len(rice_written)} RICE'd issues...")
-            refetched = []
-            for rec in rice_written:
-                issue = get_issue(server, user, token, rec.ticket,
-                                 fields=fields)
-                if not issue:
-                    print(
-                        f"  {rec.ticket}: refetch failed after RICE write",
-                        file=sys.stderr,
-                    )
-                    continue
-                refetched.append(issue)
-            if refetched:
-                enrich_issues_with_child_epics(
-                    refetched, config, server, user, token)
-                for issue in refetched:
-                    results_by_issue[issue["key"]] = evaluate_issue(
-                        issue, checks)
-                    for i, orig in enumerate(issues):
-                        if orig["key"] == issue["key"]:
-                            issues[i] = issue
-                            break
-
     print_summary(results_by_issue)
 
     # Emit artifacts before gate label/comment writes so CI still gets
-    # run-data.json if a later write crashes the process. RICE writes above
-    # are also isolated per ticket for the same reason. Child-Epic lookup
-    # failures are isolated too (enrich sets _child_epics=None) and must
-    # not flip Jira labels — see should_suppress_gate_write().
+    # run-data.json if a later write crashes the process.
     run_data = build_run_data(
         results_by_issue, config, args.dry_run, mode, args.issue)
     artifact_path = write_artifacts(run_data)
@@ -922,14 +884,10 @@ def main(argv=None):
             key = issue["key"]
             results = results_by_issue[key]
             verdict = compute_verdict(results)
-            suppress = should_suppress_gate_write(issue, config)
-            if suppress or verdict == "error":
-                reason = (
-                    "child Epic enrichment failed" if suppress
-                    else "infrastructure error"
-                )
+            if verdict == "error":
                 print(
-                    f"  {key}: skip write ({reason}; labels unchanged)",
+                    f"  {key}: skip write (infrastructure error; "
+                    "labels unchanged)",
                     file=sys.stderr,
                 )
                 continue
@@ -948,14 +906,8 @@ def main(argv=None):
     else:
         for key, results in results_by_issue.items():
             verdict = compute_verdict(results)
-            rice_note = ""
-            if key in rice_generated:
-                rec = rice_generated[key]
-                rice_note = (f" | RICE generated: R={rec.reach} I={rec.impact}"
-                             f" C={rec.confidence}% E={rec.effort}"
-                             f" → {rec.expected_rice}")
             print(f"  {key}: {verdict.upper()}"
-                  f" (dry-run, no Jira writes){rice_note}")
+                  f" (dry-run, no Jira writes)")
 
 
 if __name__ == "__main__":

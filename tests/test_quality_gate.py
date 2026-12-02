@@ -14,6 +14,8 @@ from scripts.quality_gate import (
     build_run_data,
     evaluate_issue,
     enrich_issues_with_child_epics,
+    validate_active_checks,
+    ACTIVE_CHECK_NAMES,
 )
 from scripts.jira_utils import fetch_child_epics_by_parent
 from scripts.checks import (
@@ -145,18 +147,18 @@ class TestLoadConfig:
         assert config["jql"].get("required_labels") in ([], None)
         assert "Cancelled" in config["jql"]["excluded_statuses"]
         assert config["jql"].get("target_versions_from_calendar") is True
-        assert "rice_fields" in config
         assert "labels" in config
         assert "checks" in config
 
-    def test_rice_field_ids(self):
+    def test_retired_rice_config_is_preserved(self):
         config = load_config()
-        rice = config["rice_fields"]
-        assert rice["reach"] == "customfield_10862"
-        assert rice["impact"] == "customfield_10836"
-        assert rice["confidence"] == "customfield_10838"
-        assert rice["effort"] == "customfield_10637"
-        assert rice["score"] == "customfield_10864"
+        rice = config["retired_rice_config"]
+        assert rice["fields"]["reach"] == "customfield_10862"
+        assert rice["fields"]["impact"] == "customfield_10836"
+        assert rice["fields"]["confidence"] == "customfield_10838"
+        assert rice["fields"]["effort"] == "customfield_10637"
+        assert rice["fields"]["score"] == "customfield_10864"
+        assert rice["scorer"]["max_auto_fix"] == 25
 
     def test_label_names(self):
         config = load_config()
@@ -165,35 +167,48 @@ class TestLoadConfig:
         assert labels["gate_fail"] == "rp-qg1-fail"
         assert labels["auto_rice"] == "rp-qg1-auto-rice"
 
-    def test_fpdor_phase1_checks_configured(self):
+    def test_exactly_seven_active_checks(self):
         config = load_config()
         hard = config["checks"]["hard_checks"]
-        assert len(hard) == FPDOR_TOTAL_COUNT
-        names = {c["name"]: c["type"] for c in hard}
-        assert names["has_pm"] == "field_present"
-        assert names["has_delivery_owner"] == "field_present"
-        assert names["has_rubric_pass"] == "label_present"
-        assert names["has_docs_impact"] == "docs_impact"
-        assert names["has_child_epics"] == "has_child_epics"
-        assert names["has_requirements_clarity"] == "description_criterion"
-        assert names["has_acceptance_criteria"] == "description_criterion"
-        assert names["has_risks_assumptions"] == "description_criterion"
-        assert names["has_architectural_alignment"] == "description_criterion"
-        assert names["has_uxd_description"] == "description_criterion"
-        assert names["has_cross_team_deps"] == "description_criterion"
-        assert "has_docs_required" not in names
-        by_name = {c["name"]: c for c in hard}
-        assert by_name["has_uxd_description"].get("accept_uxd_component") is True
-        assert by_name["has_cross_team_deps"].get("accept_multi_eng_components") is True
-        assert by_name["has_cross_team_deps"].get("accept_epic_creator_label") is True
-        assert by_name["has_sign_off"].get("ai_first_only") is True
-        assert by_name["has_rubric_pass"].get("ai_first_only") is True
-        child_cfg = by_name["has_child_epics"]
-        assert "RHOAIENG" in child_cfg["engineering_projects"]
-        assert "INFERENG" in child_cfg["engineering_projects"]
-        assert "RHAI" in child_cfg["engineering_projects"]
-        assert "RHELAI" in child_cfg["engineering_projects"]
-        assert "description_scorer" not in config
+        assert len(hard) == FPDOR_TOTAL_COUNT == 7
+        assert [c["name"] for c in hard] == list(ACTIVE_CHECK_NAMES)
+        validate_active_checks(config)
+
+    def test_active_check_shapes(self):
+        config = load_config()
+        by_name = {c["name"]: c for c in config["checks"]["hard_checks"]}
+        assert by_name["has_pm"]["fields"] == ["customfield_10469"]
+        assert by_name["has_target_version"]["fields"] == ["customfield_10855"]
+        assert by_name["has_release_type"]["fields"] == ["customfield_10851"]
+        assert by_name["has_delivery_owner"]["fields"] == ["assignee"]
+        assert by_name["has_sign_off"]["labels"] == [
+            "strat-creator-human-sign-off"]
+        assert "ai_first_only" not in by_name["has_sign_off"]
+        assert by_name["has_docs_impact"]["type"] == "docs_impact"
+        assert by_name["has_fix_version"]["fields"] == ["fixVersions"]
+
+    def test_retired_checks_are_preserved_but_inactive(self):
+        config = load_config()
+        retired = config["checks"]["retired_hard_checks"]
+        assert len(retired) == 11
+        names = {c["name"] for c in retired}
+        assert names == {
+            "has_rice", "has_priority", "has_components",
+            "has_rubric_pass", "has_child_epics",
+            "has_requirements_clarity", "has_acceptance_criteria",
+            "has_risks_assumptions", "has_architectural_alignment",
+            "has_uxd_description", "has_cross_team_deps",
+        }
+        assert names.isdisjoint(ACTIVE_CHECK_NAMES)
+
+    def test_validation_rejects_retired_check_in_active_set(self):
+        config = load_config()
+        config["checks"]["hard_checks"][-1] = {
+            "name": "has_child_epics",
+            "type": "has_child_epics",
+        }
+        with pytest.raises(ValueError, match="does not match"):
+            validate_active_checks(config)
 
     def test_discovery_does_not_skip_prior_passes(self):
         """rp-qg1-pass must stay in scope so criteria changes revalidate."""
@@ -212,28 +227,30 @@ class TestCollectRequiredFields:
         fields = collect_required_fields(config)
         assert isinstance(fields, list)
 
-    def test_includes_rice_fields(self):
+    def test_excludes_retired_rice_fields(self):
         config = load_config()
         fields = collect_required_fields(config)
-        assert "customfield_10862" in fields
-        assert "customfield_10836" in fields
-        assert "customfield_10838" in fields
-        assert "customfield_10637" in fields
+        assert "customfield_10862" not in fields
+        assert "customfield_10836" not in fields
+        assert "customfield_10838" not in fields
+        assert "customfield_10637" not in fields
 
-    def test_includes_priority_and_labels(self):
-        config = load_config()
-        fields = collect_required_fields(config)
-        assert "priority" in fields
-        assert "labels" in fields
-
-    def test_includes_fpdor_phase1_fields(self):
+    def test_includes_active_fields(self):
         config = load_config()
         fields = collect_required_fields(config)
         assert "customfield_10469" in fields  # Product Manager
+        assert "customfield_10855" in fields  # Target Version
+        assert "customfield_10851" in fields  # Release Type
         assert "assignee" in fields
-        assert "customfield_10665" in fields  # docs required
+        assert "fixVersions" in fields
+        assert "customfield_10665" in fields  # Product Documentation Required
         assert "components" in fields
-        assert "description" in fields
+        assert "labels" in fields
+
+    def test_description_not_requested_for_retired_checks(self):
+        config = load_config()
+        fields = collect_required_fields(config)
+        assert "description" not in fields
 
 
 # --- evaluate_issue ---
@@ -241,59 +258,73 @@ class TestCollectRequiredFields:
 class TestEvaluateIssue:
     def _checks(self):
         return instantiate_checks([
-            {
-                "name": "has_rice",
-                "type": "field_present",
-                "fields": [
-                    "customfield_10862", "customfield_10836",
-                    "customfield_10838", "customfield_10637",
-                ],
-                "auto_fix": "rice_scorer",
-            },
-            {
-                "name": "has_priority",
-                "type": "field_present",
-                "fields": ["priority"],
-            },
-            {
-                "name": "has_sign_off",
-                "type": "label_present",
-                "labels": ["strat-creator-human-sign-off"],
-            },
+            {"name": "has_pm", "type": "field_present",
+             "fields": ["customfield_10469"]},
+            {"name": "has_target_version", "type": "field_present",
+             "fields": ["customfield_10855"]},
+            {"name": "has_release_type", "type": "field_present",
+             "fields": ["customfield_10851"]},
+            {"name": "has_delivery_owner", "type": "field_present",
+             "fields": ["assignee"]},
+            {"name": "has_sign_off", "type": "label_present",
+             "labels": ["strat-creator-human-sign-off"]},
+            {"name": "has_docs_impact", "type": "docs_impact",
+             "docs_required_field": "customfield_10665",
+             "documentation_component": "Documentation"},
+            {"name": "has_fix_version", "type": "field_present",
+             "fields": ["fixVersions"]},
         ])
 
-    def test_full_pass(self):
-        issue = {"key": "RHAISTRAT-100", "fields": {
-            "customfield_10862": 8,
-            "customfield_10836": 5,
-            "customfield_10838": {"id": "16144"},
-            "customfield_10637": 3,
-            "priority": {"name": "Critical"},
+    def _issue(self):
+        return {"key": "RHAISTRAT-100", "fields": {
+            "customfield_10469": {"accountId": "pm", "displayName": "PM"},
+            "customfield_10855": [{"name": "3.7 EA1 RHOAI RELEASE"}],
+            "customfield_10851": {"value": "GA"},
+            "assignee": {"accountId": "eng", "displayName": "Owner"},
             "labels": ["strat-creator-human-sign-off"],
+            "customfield_10665": {"value": "No"},
+            "components": [],
+            "fixVersions": [{"name": "3.7 EA1 RHOAI RELEASE"}],
         }}
-        results = evaluate_issue(issue, self._checks())
+
+    def test_full_pass(self):
+        results = evaluate_issue(self._issue(), self._checks())
         assert compute_verdict(results) == "pass"
 
-    def test_missing_rice_fails(self):
-        issue = {"key": "RHAISTRAT-100", "fields": {
-            "priority": {"name": "Normal"},
-            "labels": ["strat-creator-human-sign-off"],
-        }}
+    def test_missing_sign_off_fails_for_legacy_and_ai_first(self):
+        issue = self._issue()
+        issue["fields"]["labels"] = []
         results = evaluate_issue(issue, self._checks())
         assert compute_verdict(results) == "fail"
-        rice = [r for r in results if r.name == "has_rice"][0]
-        assert rice.auto_fixable
+        sign_off = [r for r in results if r.name == "has_sign_off"][0]
+        assert not sign_off.passed
+        assert not sign_off.not_applicable
 
-    def test_missing_priority_fails(self):
-        issue = {"key": "RHAISTRAT-100", "fields": {
-            "customfield_10862": 8,
-            "customfield_10836": 5,
-            "customfield_10838": {"id": "16144"},
-            "customfield_10637": 3,
-            "labels": ["strat-creator-human-sign-off"],
-        }}
+    def test_missing_fix_version_fails(self):
+        issue = self._issue()
+        issue["fields"]["fixVersions"] = []
         results = evaluate_issue(issue, self._checks())
         assert compute_verdict(results) == "fail"
+
+    def test_no_rice_autofix_check(self):
+        results = evaluate_issue(self._issue(), self._checks())
+        assert not any(r.name == "has_rice" for r in results)
+        assert not any(r.auto_fixable for r in results)
+
+    def test_manual_rice_fields_are_ignored(self):
+        """Manual RICE entry remains valid for human prioritization work."""
+        issue = self._issue()
+        issue["fields"].update({
+            "customfield_10862": 13,
+            "customfield_10836": 8,
+            "customfield_10838": {"id": "16145", "value": "75%"},
+            "customfield_10637": 5,
+            "customfield_10864": 15.6,
+        })
+        results = evaluate_issue(issue, self._checks())
+        assert compute_verdict(results) == "pass"
+        assert not any(r.infra_error for r in results)
+        assert not any(r.name == "has_rice" for r in results)
 
 
 # --- build_run_data ---
@@ -593,60 +624,52 @@ class TestBuildGateComment:
         "auto_rice": "rp-qg1-auto-rice",
     }
 
-    def _results(self, *, fail_rice=False, na_sign_off=False):
-        names = [
-            "has_rice", "has_priority", "has_pm", "has_delivery_owner",
-            "has_sign_off", "has_rubric_pass", "has_components",
-            "has_release_type", "has_docs_impact", "has_target_version",
-            "has_child_epics", "has_requirements_clarity",
-            "has_acceptance_criteria", "has_risks_assumptions",
-            "has_architectural_alignment", "has_uxd_description",
-            "has_cross_team_deps",
-        ]
-        results = []
-        for name in names:
-            na = (
-                na_sign_off
-                and name in ("has_sign_off", "has_rubric_pass")
-            )
-            passed = not (fail_rice and name == "has_rice")
-            results.append(CheckResult(
-                name=name,
-                passed=passed or na,
-                details="ok" if passed else "Missing fields",
-                not_applicable=na,
-            ))
-        return results
+    ACTIVE_NAMES = [
+        "has_pm", "has_target_version", "has_release_type",
+        "has_delivery_owner", "has_sign_off", "has_docs_impact",
+        "has_fix_version",
+    ]
 
-    def test_score_line_shows_seventeen_with_na_and_fail(self):
+    def _results(self, *, fail="has_fix_version"):
+        return [
+            CheckResult(
+                name=name,
+                passed=name != fail,
+                details="ok" if name != fail else "Missing fields: fixVersions",
+            )
+            for name in self.ACTIVE_NAMES
+        ]
+
+    def test_score_line_shows_seven_with_fail(self):
         issue = {"fields": {"labels": []}}
         md = build_gate_comment(
-            issue, self._results(fail_rice=True, na_sign_off=True),
+            issue, self._results(fail="has_fix_version"),
             "fail", self.LABEL_CONFIG,
         )
-        assert "**Score: 16/17** (2 N/A, 1 FAIL)" in md
-        assert "Checks ordered by importance (critical first)." in md
-        assert "| Human Sign-off | Medium | N/A |" in md
-        assert "| Strategy Rubric Pass | Soft | N/A |" in md
-        # Critical checks appear before the soft N/A row in the table.
-        table = md.split("| Check | Importance |")[1]
-        assert table.index("Components") < table.index("Human Sign-off")
+        assert "**Score: 6/7** (0 N/A, 1 FAIL)" in md
+        assert "| Product Manager | Critical | PASS |" in md
+        assert "| Target Version | Critical | PASS |" in md
+        assert "| Release Type | Critical | PASS |" in md
+        assert "| Assignee (Delivery Owner) | Critical | PASS |" in md
+        assert "| Feature Human Signoff | Critical | PASS |" in md
+        assert "| Product Documentation Required | Critical | PASS |" in md
+        assert "| Fix Version | Critical | FAIL | Missing fields: Fix Version |" in md
 
     def test_score_line_all_pass(self):
         issue = {"fields": {"labels": []}}
         md = build_gate_comment(
-            issue, self._results(na_sign_off=True),
+            issue, self._results(fail=None),
             "pass", self.LABEL_CONFIG,
         )
-        assert "**Score: 17/17** (2 N/A, 0 FAIL)" in md
+        assert "**Score: 7/7** (0 N/A, 0 FAIL)" in md
 
-    def test_build_run_data_includes_fpdor_score(self):
-        results = self._results(na_sign_off=True)
+    def test_build_run_data_includes_seven_item_score(self):
+        results = self._results(fail=None)
         data = build_run_data(
             {"RHAISTRAT-1": results},
             {"labels": self.LABEL_CONFIG},
             dry_run=True,
             mode="single",
         )
-        assert data["issues"][0]["fpdor"]["passed_count"] == 17
+        assert data["issues"][0]["fpdor"]["passed_count"] == 7
         assert data["issues"][0]["fpdor"]["total_count"] == FPDOR_TOTAL_COUNT
