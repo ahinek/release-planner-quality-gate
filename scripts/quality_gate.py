@@ -109,7 +109,35 @@ def _requires_target_version_clause(jql_cfg: dict) -> bool:
     return bool(jql_cfg.get("target_versions_from_calendar", True))
 
 
-def build_jql(config, as_of=None):
+def _configured_projects(jql_cfg: dict) -> list:
+    """Return the project keys named by the discovery configuration."""
+    scopes = jql_cfg.get("scopes")
+    if scopes:
+        return [scope["project"] for scope in scopes]
+    return [jql_cfg["project"]] if jql_cfg.get("project") else []
+
+
+def _target_version_clause(jql_cfg: dict, versions: list):
+    """Build the Target Version filter clause, or None when unconstrained.
+
+    ``include_blank_target_version`` keeps Features whose Target Version is
+    still empty in scope, so the gate can report the missing field instead
+    of silently skipping the Feature. It is ignored when no versions
+    resolve: scanning blank-TV Features without the calendar would widen
+    discovery to the whole backlog, so that case still fails closed.
+    """
+    if not versions:
+        if _requires_target_version_clause(jql_cfg):
+            return f'cf[10855] = "{_NO_TV_SENTINEL}"'
+        return None
+    version_list = ", ".join(f'"{v}"' for v in versions)
+    clause = f"cf[10855] IN ({version_list})"
+    if jql_cfg.get("include_blank_target_version"):
+        clause = f"({clause} OR cf[10855] IS EMPTY)"
+    return clause
+
+
+def build_jql(config, as_of=None, project_filter=None):
     """Build discovery JQL from pipeline-settings config.
 
     Supports either legacy ``jql.project`` or multi-scope ``jql.scopes``.
@@ -119,24 +147,35 @@ def build_jql(config, as_of=None):
     When calendar/explicit TV resolution is enabled but yields no names,
     JQL uses a never-match Target Version clause (fail closed) instead of
     omitting the filter and scanning the whole backlog.
+
+    ``project_filter`` narrows discovery to a single configured project
+    (used by ``--project`` for staged rollouts).
     """
     jql_cfg = config["jql"]
     scopes = jql_cfg.get("scopes")
+    if project_filter:
+        configured = _configured_projects(jql_cfg)
+        if project_filter not in configured:
+            raise ValueError(
+                f"project {project_filter} is not a configured discovery "
+                f"scope (configured: {', '.join(configured) or 'none'})"
+            )
+        if scopes:
+            scopes = [s for s in scopes if s["project"] == project_filter]
     if scopes:
         scope_jql = " OR ".join(_scope_clause(s) for s in scopes)
         clauses = [f"({scope_jql})"]
     else:
-        clauses = [f'project = {jql_cfg["project"]}']
+        project = project_filter or jql_cfg["project"]
+        clauses = [f"project = {project}"]
 
     for label in jql_cfg.get("required_labels") or []:
         clauses.append(f'labels = "{label}"')
 
     versions = resolve_discovery_target_versions(config, as_of=as_of)
-    if versions:
-        version_list = ", ".join(f'"{v}"' for v in versions)
-        clauses.append(f"cf[10855] IN ({version_list})")
-    elif _requires_target_version_clause(jql_cfg):
-        clauses.append(f'cf[10855] = "{_NO_TV_SENTINEL}"')
+    tv_clause = _target_version_clause(jql_cfg, versions)
+    if tv_clause:
+        clauses.append(tv_clause)
 
     excluded = jql_cfg.get("excluded_statuses") or []
     if excluded:
@@ -173,8 +212,14 @@ def collect_required_fields(config):
     return sorted(fields)
 
 
-def discover_issues(config, server, user, token, issue_key=None):
-    """Discover issues to evaluate — single key or JQL batch."""
+def discover_issues(config, server, user, token, issue_key=None, limit=None,
+                    project_filter=None):
+    """Discover issues to evaluate — single key or JQL batch.
+
+    ``limit`` caps a batch run (sorted by the configured order) so a first
+    post-merge run can be staged; ``project_filter`` narrows discovery to
+    one configured project.
+    """
     fields = collect_required_fields(config)
     if issue_key:
         try:
@@ -188,8 +233,15 @@ def discover_issues(config, server, user, token, issue_key=None):
                 raise
             return []
         return [issue] if issue else []
-    jql = build_jql(config)
-    return search_issues(server, user, token, jql, fields=fields)
+    jql = build_jql(config, project_filter=project_filter)
+    issues = search_issues(server, user, token, jql, fields=fields)
+    if limit is not None and len(issues) > limit:
+        print(
+            f"Limiting run to {limit} of {len(issues)} discovered issue(s).",
+            file=sys.stderr,
+        )
+        issues = issues[:limit]
+    return issues
 
 
 def _child_epics_check_config(config):
@@ -803,7 +855,18 @@ def main(argv=None):
     parser.add_argument(
         "--config", metavar="PATH",
         help="Path to pipeline-settings.yaml (default: config/pipeline-settings.yaml)")
+    parser.add_argument(
+        "--limit", metavar="N", type=int,
+        help="Evaluate at most N discovered issues (staged rollout aid)")
+    parser.add_argument(
+        "--project", metavar="KEY",
+        help="Restrict batch discovery to one configured project (e.g. AIPCC)")
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be a positive integer")
+    if args.issue and args.limit:
+        print("Note: --limit is ignored when --issue is given.",
+              file=sys.stderr)
 
     config = load_config(args.config)
     validate_active_checks(config)
@@ -814,7 +877,9 @@ def main(argv=None):
     print(f"Release Quality Gate 1 — mode={mode}, dry_run={args.dry_run}")
 
     issues = discover_issues(config, server, user, token,
-                             issue_key=args.issue)
+                             issue_key=args.issue,
+                             limit=None if args.issue else args.limit,
+                             project_filter=args.project)
     if not issues:
         # Loud zero-discovery guards: a silent green no-op hid both the
         # 2026-11 stale-calendar window and the 2026-11-15/16 revoked-

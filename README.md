@@ -63,6 +63,12 @@ It excludes Closed, Resolved, and Cancelled issues and limits Target Version to
 release-calendar events whose code freeze is still in the future. The calendar
 expands to RHOAI, RHAII, and RHELAI picklist values.
 
+Features with a blank Target Version are also in scope
+(`include_blank_target_version`), so a Feature missing that field gets a gate
+comment reporting it rather than disappearing from discovery. If the calendar
+resolves no versions at all, discovery still fails closed — it never widens to
+the whole backlog just because blank Target Versions are allowed.
+
 Features remain in RHAISTRAT. Engineering Epics and lower-level work may live in
 other projects; QG1 does not inspect them.
 
@@ -92,6 +98,21 @@ make run
 ```
 
 `--dry-run` evaluates the gate but writes nothing to Jira.
+
+Staged rollouts:
+
+```bash
+# Evaluate only the first 25 discovered Features
+python -m scripts.quality_gate --limit 25
+
+# Evaluate one project only (must be a configured scope)
+python -m scripts.quality_gate --project AIPCC --limit 25
+```
+
+`--limit` and `--project` apply to batch runs only and are ignored with
+`--issue`. Use them for a first run after a checklist change, since the
+fingerprint includes the check configuration and every in-scope Feature is
+rewritten once.
 
 QG1 does not contain a scheduler. Production cadence is controlled by the
 external GitLab `qg1-batch` runner, currently documented as running daily at

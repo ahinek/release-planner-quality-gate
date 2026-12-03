@@ -26,6 +26,7 @@ from scripts.checks import (
     instantiate_checks,
 )
 import scripts.checks.hard_checks  # noqa: F401
+import scripts.quality_gate as qg
 
 
 # --- JQL Builder ---
@@ -134,6 +135,116 @@ class TestBuildJql:
             'cf[10855] IN ("3.6 EA1 RHOAI RELEASE", "3.7 GA RHOAI RELEASE")'
             in jql
         )
+
+
+    def test_blank_target_version_included_when_enabled(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text(
+            '{"events":[{"version":"3.6","event":"EA1","codeFreeze":"2026-08-21"}]}'
+        )
+        from datetime import date
+
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+                "include_blank_target_version": True,
+            }
+        }
+        jql = build_jql(config, as_of=date(2026, 8, 14))
+        assert "(cf[10855] IN (" in jql
+        assert "cf[10855] IS EMPTY" in jql
+
+    def test_blank_target_version_excluded_by_default(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text(
+            '{"events":[{"version":"3.6","event":"EA1","codeFreeze":"2026-08-21"}]}'
+        )
+        from datetime import date
+
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+            }
+        }
+        jql = build_jql(config, as_of=date(2026, 8, 14))
+        assert "cf[10855] IS EMPTY" not in jql
+
+    def test_blank_target_version_still_fails_closed_without_calendar(
+            self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text('{"events":[]}')
+        config = {
+            "jql": {
+                "project": "RHAISTRAT",
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+                "include_blank_target_version": True,
+            }
+        }
+        jql = build_jql(config)
+        assert "cf[10855] IS EMPTY" not in jql
+        assert "__qg1-no-discovery-target-versions__" in jql
+
+    def test_project_filter_narrows_scopes(self, tmp_path):
+        calendar_path = tmp_path / "cal.json"
+        calendar_path.write_text(
+            '{"events":[{"version":"3.6","event":"EA1","codeFreeze":"2026-08-21"}]}'
+        )
+        from datetime import date
+
+        config = {
+            "jql": {
+                "scopes": [
+                    {"project": "RHAISTRAT", "issuetypes": ["Feature", "Initiative"]},
+                    {"project": "AIPCC", "issuetypes": ["Feature"]},
+                ],
+                "target_versions_from_calendar": True,
+                "calendar_path": str(calendar_path),
+            }
+        }
+        jql = build_jql(config, as_of=date(2026, 8, 14),
+                        project_filter="AIPCC")
+        assert "RHAISTRAT" not in jql
+        assert "(project = AIPCC AND issuetype = Feature)" in jql
+
+    def test_project_filter_rejects_unknown_project(self):
+        config = load_config()
+        with pytest.raises(ValueError, match="not a configured discovery scope"):
+            build_jql(config, project_filter="NOTAPROJECT")
+
+
+class TestDiscoveryLimits:
+    def test_limit_caps_batch(self):
+        config = load_config()
+        fake = [{"key": f"RHAISTRAT-{i}"} for i in range(10)]
+        with patch.object(qg, "search_issues", return_value=fake):
+            got = qg.discover_issues(config, None, None, None, limit=3)
+        assert [i["key"] for i in got] == ["RHAISTRAT-0", "RHAISTRAT-1",
+                                           "RHAISTRAT-2"]
+
+    def test_limit_not_applied_when_batch_is_smaller(self):
+        config = load_config()
+        fake = [{"key": "RHAISTRAT-1"}]
+        with patch.object(qg, "search_issues", return_value=fake):
+            got = qg.discover_issues(config, None, None, None, limit=50)
+        assert len(got) == 1
+
+    def test_single_issue_bypasses_discovery_filters(self):
+        config = load_config()
+        with patch.object(qg, "search_issues") as search, \
+                patch.object(qg, "get_issue", return_value={"key": "RHAISTRAT-9"}):
+            got = qg.discover_issues(config, None, None, None,
+                                     issue_key="RHAISTRAT-9")
+        assert got == [{"key": "RHAISTRAT-9"}]
+        search.assert_not_called()
+
+    def test_non_positive_limit_is_rejected(self, monkeypatch):
+        with pytest.raises(SystemExit):
+            qg.main(["--limit", "0"])
 
 
 # --- Config Loading ---
