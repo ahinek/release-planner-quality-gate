@@ -11,13 +11,14 @@ silently lost the whole label sync.
 
 These tests pin the guards: blocking stdio is restored at startup (and
 main() actually invokes it), a summary-print failure no longer precedes
-the artifact write and the gate label/comment writes, and a *persistent*
-stdout or stderr failure cannot abort the Jira write loop.
+the artifact write and the gate label/comment writes, a *persistent*
+stdout failure is neutralized for the rest of the run, and error-path
+stderr diagnostics (including a broken stderr) cannot abort the Jira
+write loop.
 """
 import fcntl
 import io
 import os
-import sys
 from unittest.mock import patch
 
 import scripts.quality_gate as qg
@@ -71,24 +72,32 @@ def _issues(n):
 
 
 class _BrokenStream:
-    """Stream whose writes (optionally) raise like a full O_NONBLOCK fd."""
+    """Stream whose writes/flushes raise like a full O_NONBLOCK fd.
+
+    ``broken``      — every write and flush raises (persistent failure).
+    ``broken_flush`` — writes succeed (buffered), only flush raises
+                       (deferred-failure mode: pins sys.stdout.flush()
+                       inside the guarded block).
+    """
 
     def __init__(self, real):
         self._real = real
         self.broken = False
+        self.broken_flush = False
+
+    def _raise(self):
+        raise BlockingIOError(
+            11, "write could not complete without blocking"
+        )
 
     def write(self, s):
         if self.broken:
-            raise BlockingIOError(
-                11, "write could not complete without blocking"
-            )
+            self._raise()
         return self._real.write(s)
 
     def flush(self):
-        if self.broken:
-            raise BlockingIOError(
-                11, "write could not complete without blocking"
-            )
+        if self.broken or self.broken_flush:
+            self._raise()
         return self._real.flush()
 
     def fileno(self):
@@ -139,6 +148,7 @@ class TestSummaryPrintDoesNotAbortRun:
         monkeypatch.setenv("JIRA_USER", "bot@example.com")
         monkeypatch.setenv("JIRA_TOKEN", "token-value")
         cfg = _write_config(tmp_path)
+        monkeypatch.setattr(qg.sys, "stdout", io.StringIO())
         mocks = _patched_main_mocks(_issues(2))
         with mocks[0], mocks[1], mocks[2], patch.object(
             qg,
@@ -250,8 +260,11 @@ class TestPersistentStreamFailure:
         monkeypatch.setenv("JIRA_USER", "bot@example.com")
         monkeypatch.setenv("JIRA_TOKEN", "token-value")
         cfg = _write_config(tmp_path)
+        # Give main() a monkeypatch-managed stdout so the handler's
+        # devnull redirect is undone at teardown (no fd leak under -s).
+        monkeypatch.setattr(qg.sys, "stdout", io.StringIO())
         monkeypatch.setattr(
-            qg.sys, "stderr", _BrokenStream(io.StringIO(), )
+            qg.sys, "stderr", _BrokenStream(io.StringIO())
         )
         # Break stderr for good before main() starts.
         qg.sys.stderr.broken = True
@@ -267,3 +280,149 @@ class TestPersistentStreamFailure:
 
         assert mock_write_artifacts.called
         assert mock_write_gate.call_count == 2
+
+
+class TestDeferredAndShutdownFailures:
+    """Failures that surface only at flush time, not at print time."""
+
+    def test_flush_only_failure_is_caught_by_the_guard(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """Writes succeed, the buffer fills, only the flush raises.
+
+        Pins sys.stdout.flush() as the last statement inside the guarded
+        block: deleting it leaves this failure to surface in the write
+        loop or at shutdown instead.
+        """
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        flaky = _BrokenStream(io.StringIO())
+        flaky.broken_flush = True  # writes OK, flush raises
+        monkeypatch.setattr(qg.sys, "stdout", flaky)
+
+        mocks = _patched_main_mocks(_issues(2))
+        with mocks[0], mocks[1], mocks[2], mocks[3] as \
+                mock_write_artifacts, mocks[4] as mock_write_gate:
+            qg.main(["--config", cfg])  # real print_summary runs
+
+        assert mock_write_artifacts.called
+        assert mock_write_gate.call_count == 2
+        err = capsys.readouterr().err
+        assert "summary output failed" in err
+        assert "Jira write failed" not in err
+
+    def test_valueerror_from_summary_is_caught(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """A ValueError from the summary path (closed stream mid-run,
+        UnicodeEncodeError) is caught by the (OSError, ValueError) guard."""
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        monkeypatch.setattr(qg.sys, "stdout", io.StringIO())
+
+        mocks = _patched_main_mocks(_issues(2))
+        with mocks[0], mocks[1], mocks[2], patch.object(
+            qg,
+            "print_summary",
+            side_effect=ValueError("I/O operation on closed file"),
+        ), mocks[3] as mock_write_artifacts, mocks[4] as mock_write_gate:
+            qg.main(["--config", cfg])  # must not raise
+
+        assert mock_write_artifacts.called
+        assert mock_write_gate.call_count == 2
+        err = capsys.readouterr().err
+        assert "summary output failed" in err
+        assert "ValueError" in err
+
+    def test_devnull_open_failure_falls_back_to_null_sink(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """If opening /dev/null fails, an in-process sink keeps the run alive."""
+        import builtins
+
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        monkeypatch.setattr(qg.sys, "stdout", io.StringIO())
+
+        real_open = builtins.open
+
+        def no_devnull(file, *args, **kwargs):
+            if os.devnull in str(file):
+                raise OSError(24, "Too many open files")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", no_devnull)
+        mocks = _patched_main_mocks(_issues(2))
+        with mocks[0], mocks[1], mocks[2], patch.object(
+            qg,
+            "print_summary",
+            side_effect=BlockingIOError(
+                11, "write could not complete without blocking"
+            ),
+        ), mocks[3] as mock_write_artifacts, mocks[4] as mock_write_gate:
+            qg.main(["--config", cfg])  # must not raise
+
+        # The fallback sink is in place and accepted further output.
+        assert isinstance(qg.sys.stdout, qg._NullSink)
+        assert mock_write_artifacts.called
+        assert mock_write_gate.call_count == 2
+
+
+class TestBrokenStderrInWriteLoop:
+    """Error-path stderr diagnostics on a broken stderr.
+
+    The loop's skip-write and Jira-write-failed diagnostics go through
+    _eprint: on a broken stderr they must be swallowed (and the stream
+    neutralized) rather than abort the remaining issues.
+    """
+
+    def test_skip_and_failure_diagnostics_do_not_abort_loop(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        monkeypatch.setattr(qg.sys, "stdout", io.StringIO())
+        monkeypatch.setattr(
+            qg.sys, "stderr", _BrokenStream(io.StringIO())
+        )
+        qg.sys.stderr.broken = True
+
+        issues = _issues(3)
+
+        def fake_suppress(issue, _config):
+            return issue["key"] == "RHAISTRAT-1"  # skip-write path
+
+        def flaky_write(server, user, token, issue, results, **kwargs):
+            if issue["key"] == "RHAISTRAT-2":
+                raise RuntimeError("jira 503")  # write-failed path
+            return "written"
+
+        mocks = _patched_main_mocks(issues)
+        with mocks[0], mocks[1], mocks[2], patch.object(
+            qg,
+            "print_summary",
+            side_effect=BlockingIOError(
+                11, "write could not complete without blocking"
+            ),
+        ), patch.object(
+            qg, "should_suppress_gate_write", side_effect=fake_suppress
+        ), mocks[3], patch.object(
+            qg, "write_issue_gate_result", side_effect=flaky_write
+        ) as mock_write_gate:
+            qg.main(["--config", cfg])  # must not raise
+
+        # Issues 2 and 3 were attempted (issue 1 is suppressed before
+        # the write call — that is the skip-write path working); the
+        # broken stderr did not abort the loop at either diagnostic.
+        assert mock_write_gate.call_count == 2
+
+        # stderr was neutralized by _eprint after its first failure.
+        assert not isinstance(qg.sys.stderr, _BrokenStream)
