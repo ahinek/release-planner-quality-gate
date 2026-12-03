@@ -396,13 +396,16 @@ class TestBrokenStderrInWriteLoop:
         qg.sys.stderr.broken = True
 
         issues = _issues(3)
+        written = []
 
         def fake_suppress(issue, _config):
             return issue["key"] == "RHAISTRAT-1"  # skip-write path
 
-        def flaky_write(server, user, token, issue, results, **kwargs):
+        def flaky_write(server, user, token, issue, results,
+                        label_config, **kwargs):
             if issue["key"] == "RHAISTRAT-2":
                 raise RuntimeError("jira 503")  # write-failed path
+            written.append(issue["key"])
             return "written"
 
         mocks = _patched_main_mocks(issues)
@@ -422,7 +425,10 @@ class TestBrokenStderrInWriteLoop:
         # Issues 2 and 3 were attempted (issue 1 is suppressed before
         # the write call — that is the skip-write path working); the
         # broken stderr did not abort the loop at either diagnostic.
+        # Issue 3's write genuinely completed after issue 2's simulated
+        # Jira failure — the loop continues past a write failure.
         assert mock_write_gate.call_count == 2
+        assert written == ["RHAISTRAT-3"]
 
         # stderr was neutralized by _eprint after its first failure.
         assert not isinstance(qg.sys.stderr, _BrokenStream)
