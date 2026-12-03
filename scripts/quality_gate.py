@@ -759,7 +759,29 @@ def print_summary(results_by_issue):
     print(f"{'='*70}\n")
 
 
+def _restore_blocking_stdio():
+    """Best-effort restore of blocking mode on inherited stdio fds.
+
+    In CI the gate inherits stdout/stderr that an earlier subprocess in
+    the same job may have left in O_NONBLOCK. Python then raises
+    BlockingIOError on EAGAIN instead of blocking when the runner's log
+    drain falls behind, and an unhandled one in print_summary() killed
+    eight nightly runs after evaluation but before run-data.json and the
+    Jira gate writes (2026-11-20 → 2026-12-03, CC-149). Restoring
+    blocking mode makes a slow log consumer slow the job instead of
+    failing it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            os.set_blocking(stream.fileno(), True)
+        except (AttributeError, OSError, ValueError):
+            # Replaced streams (test capture, redirections) or platforms
+            # without os.set_blocking: best effort only.
+            pass
+
+
 def main(argv=None):
+    _restore_blocking_stdio()
     parser = argparse.ArgumentParser(
         description="Release Quality Gate 1: Feature Definition of Ready for Planning"
     )
@@ -898,17 +920,33 @@ def main(argv=None):
                             issues[i] = issue
                             break
 
-    print_summary(results_by_issue)
-
-    # Emit artifacts before gate label/comment writes so CI still gets
-    # run-data.json if a later write crashes the process. RICE writes above
-    # are also isolated per ticket for the same reason. Child-Epic lookup
-    # failures are isolated too (enrich sets _child_epics=None) and must
-    # not flip Jira labels — see should_suppress_gate_write().
+    # Emit artifacts before the summary print and the gate label/comment
+    # writes so CI still gets run-data.json even if a later output or
+    # write crashes the process. RICE writes above are also isolated per
+    # ticket for the same reason. Child-Epic lookup failures are isolated
+    # too (enrich sets _child_epics=None) and must not flip Jira labels —
+    # see should_suppress_gate_write().
     run_data = build_run_data(
         results_by_issue, config, args.dry_run, mode, args.issue)
     artifact_path = write_artifacts(run_data)
-    print(f"Artifacts written to {artifact_path}")
+
+    # The summary print is the job's largest output burst (~470 rows, up
+    # to ~250 KB) emitted in a tight loop. When the CI runner's log drain
+    # falls behind, a non-blocking stdout turns a slow consumer into
+    # BlockingIOError — eight nightly runs died here, after evaluation
+    # but before the Jira writes below (2026-11-20 → 2026-12-03, CC-149).
+    # _restore_blocking_stdio() removes the EAGAIN case; this guard makes
+    # any other stdout failure non-fatal too: printing must never abort
+    # the run before the gate labels are applied.
+    try:
+        print(f"Artifacts written to {artifact_path}")
+        print_summary(results_by_issue)
+    except OSError as exc:
+        print(
+            f"WARNING: summary output failed ({exc!r}); "
+            "continuing with gate writes",
+            file=sys.stderr,
+        )
 
     # Apply verdict labels and post gate comment (full run only).
     # Skip Jira writes when the result fingerprint is unchanged and labels
