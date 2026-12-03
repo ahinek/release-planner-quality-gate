@@ -4,6 +4,9 @@ Quality Gate 1 (QG1): Feature Definition of Ready for Planning. QG1 evaluates
 in-scope Features against a fixed **seven-item checklist** and applies
 `rp-qg1-pass` or `rp-qg1-fail`.
 
+The move from the former 17-item checklist to seven — what was retired, and
+why — is documented in [docs/WHAT-CHANGED.md](docs/WHAT-CHANGED.md).
+
 ## Active checklist
 
 | # | Readiness criterion | Evidence |
