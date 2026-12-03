@@ -774,7 +774,7 @@ def _restore_blocking_stdio():
     for stream in (sys.stdout, sys.stderr):
         try:
             os.set_blocking(stream.fileno(), True)
-        except (AttributeError, OSError, ValueError):
+        except (AttributeError, NotImplementedError, OSError, ValueError):
             # Replaced streams (test capture, redirections) or platforms
             # without os.set_blocking: best effort only.
             pass
@@ -935,18 +935,32 @@ def main(argv=None):
     # falls behind, a non-blocking stdout turns a slow consumer into
     # BlockingIOError — eight nightly runs died here, after evaluation
     # but before the Jira writes below (2026-11-20 → 2026-12-03, CC-149).
-    # _restore_blocking_stdio() removes the EAGAIN case; this guard makes
-    # any other stdout failure non-fatal too: printing must never abort
-    # the run before the gate labels are applied.
+    # _restore_blocking_stdio() removes the EAGAIN case when it succeeds
+    # (nothing in this process re-sets the flag; in principle another
+    # process sharing the fd could). This guard keeps any other stdout
+    # failure non-fatal: printing must never abort the run before the
+    # gate labels are applied.
     try:
         print(f"Artifacts written to {artifact_path}")
         print_summary(results_by_issue)
-    except OSError as exc:
-        print(
-            f"WARNING: summary output failed ({exc!r}); "
-            "continuing with gate writes",
-            file=sys.stderr,
-        )
+        sys.stdout.flush()
+    except (OSError, ValueError) as exc:
+        try:
+            print(
+                f"WARNING: summary output failed ({exc!r}); "
+                "continuing with gate writes",
+                file=sys.stderr,
+            )
+        except (OSError, ValueError):
+            # The warning itself must never abort the gate writes.
+            pass
+        # A stream that just failed stays failed: buffered bytes remain
+        # and every later print would re-raise — mislabeling successful
+        # Jira writes as failures in the log, and failing again at
+        # interpreter shutdown (the 2026-12-02 exit-120 signature).
+        # Redirect stdout so all later output in this process is dropped
+        # instead; the artifact and the Jira writes are the product.
+        sys.stdout = open(os.devnull, "w")
 
     # Apply verdict labels and post gate comment (full run only).
     # Skip Jira writes when the result fingerprint is unchanged and labels

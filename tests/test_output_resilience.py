@@ -3,18 +3,21 @@
 Background: eight nightly QG1 batch runs (2026-11-20 → 2026-12-03,
 CC-149) crashed in print_summary() with ``BlockingIOError: [Errno 11]
 write could not complete without blocking`` — the job's stdout was left
-O_NONBLOCK by an earlier subprocess in the CI job, and the ~250 KB
-summary burst outran the runner's log drain. The crash landed after
-evaluation but before write_artifacts() and the Jira gate writes, so
-each failed night silently lost the whole label sync.
+non-blocking by an unidentified process earlier in the CI job (setter
+unidentified, per CC-149), and the ~250 KB summary burst can outrun the
+runner's log drain. The crash landed after evaluation but before
+write_artifacts() and the Jira gate writes, so each failed night
+silently lost the whole label sync.
 
-These tests pin the two guards: blocking stdio is restored at startup,
-and a summary-print failure no longer precedes the artifact write and
-the gate label/comment writes.
+These tests pin the guards: blocking stdio is restored at startup (and
+main() actually invokes it), a summary-print failure no longer precedes
+the artifact write and the gate label/comment writes, and a *persistent*
+stdout or stderr failure cannot abort the Jira write loop.
 """
 import fcntl
 import io
 import os
+import sys
 from unittest.mock import patch
 
 import scripts.quality_gate as qg
@@ -45,20 +48,74 @@ def _write_config(tmp_path):
     return str(cfg)
 
 
+def _patched_main_mocks(issues):
+    """Common main() harness: patched Jira I/O, discovery, artifacts."""
+    return (
+        patch.object(qg, "verify_credentials"),
+        patch.object(qg, "discover_issues", return_value=issues),
+        patch.object(qg, "enrich_issues_with_child_epics"),
+        patch.object(
+            qg,
+            "write_artifacts",
+            return_value="/tmp/artifacts/run-data.json",
+        ),
+        patch.object(qg, "write_issue_gate_result"),
+    )
+
+
+def _issues(n):
+    return [
+        {"key": f"RHAISTRAT-{i}", "fields": {"labels": []}}
+        for i in range(1, n + 1)
+    ]
+
+
+class _BrokenStream:
+    """Stream whose writes (optionally) raise like a full O_NONBLOCK fd."""
+
+    def __init__(self, real):
+        self._real = real
+        self.broken = False
+
+    def write(self, s):
+        if self.broken:
+            raise BlockingIOError(
+                11, "write could not complete without blocking"
+            )
+        return self._real.write(s)
+
+    def flush(self):
+        if self.broken:
+            raise BlockingIOError(
+                11, "write could not complete without blocking"
+            )
+        return self._real.flush()
+
+    def fileno(self):
+        return self._real.fileno()
+
+
 class TestRestoreBlockingStdio:
-    def test_clears_nonblocking_flag(self, monkeypatch):
-        read_fd, write_fd = os.pipe()
-        os.set_blocking(write_fd, False)
-        stream = os.fdopen(write_fd, "w")
-        monkeypatch.setattr(qg.sys, "stdout", stream)
-        monkeypatch.setattr(qg.sys, "stderr", stream)
+    def test_clears_nonblocking_flag_on_both_streams(self, monkeypatch):
+        # Two separate pipes: the helper must handle stdout and stderr
+        # independently, not just whichever stream shares a fd.
+        read_out, write_out = os.pipe()
+        read_err, write_err = os.pipe()
+        out_stream = os.fdopen(write_out, "w")
+        err_stream = os.fdopen(write_err, "w")
+        os.set_blocking(write_out, False)
+        os.set_blocking(write_err, False)
+        monkeypatch.setattr(qg.sys, "stdout", out_stream)
+        monkeypatch.setattr(qg.sys, "stderr", err_stream)
         try:
             qg._restore_blocking_stdio()
-            flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
-            assert flags & os.O_NONBLOCK == 0
+            assert fcntl.fcntl(write_out, fcntl.F_GETFL) & os.O_NONBLOCK == 0
+            assert fcntl.fcntl(write_err, fcntl.F_GETFL) & os.O_NONBLOCK == 0
         finally:
-            os.close(read_fd)
-            stream.close()
+            os.close(read_out)
+            os.close(read_err)
+            out_stream.close()
+            err_stream.close()
 
     def test_tolerates_replaced_streams(self, monkeypatch):
         # Streams without a real fileno (test capture, redirections) must
@@ -82,29 +139,21 @@ class TestSummaryPrintDoesNotAbortRun:
         monkeypatch.setenv("JIRA_USER", "bot@example.com")
         monkeypatch.setenv("JIRA_TOKEN", "token-value")
         cfg = _write_config(tmp_path)
-        issue = {"key": "RHAISTRAT-1", "fields": {"labels": []}}
-
-        with patch.object(qg, "verify_credentials"), patch.object(
-            qg, "discover_issues", return_value=[issue]
-        ), patch.object(qg, "enrich_issues_with_child_epics"), patch.object(
+        mocks = _patched_main_mocks(_issues(2))
+        with mocks[0], mocks[1], mocks[2], patch.object(
             qg,
             "print_summary",
             side_effect=BlockingIOError(
                 11, "write could not complete without blocking"
             ),
-        ), patch.object(
-            qg,
-            "write_artifacts",
-            return_value=str(tmp_path / "artifacts" / "run-data.json"),
-        ) as mock_write_artifacts, patch.object(
-            qg, "write_issue_gate_result"
-        ) as mock_write_gate:
+        ), mocks[3] as mock_write_artifacts, mocks[4] as mock_write_gate:
             qg.main(["--config", cfg])
 
         assert mock_write_artifacts.called
-        assert mock_write_gate.called
+        assert mock_write_gate.call_count == 2
         err = capsys.readouterr().err
         assert "summary output failed" in err
+        assert "BlockingIOError" in err  # exception named for diagnosis
 
     def test_artifacts_written_before_summary_print(
         self, monkeypatch, tmp_path
@@ -114,18 +163,17 @@ class TestSummaryPrintDoesNotAbortRun:
         monkeypatch.setenv("JIRA_USER", "bot@example.com")
         monkeypatch.setenv("JIRA_TOKEN", "token-value")
         cfg = _write_config(tmp_path)
-        issue = {"key": "RHAISTRAT-1", "fields": {"labels": []}}
         order = []
 
         def fake_write_artifacts(_run_data):
             order.append("artifacts")
-            return str(tmp_path / "artifacts" / "run-data.json")
+            return "/tmp/artifacts/run-data.json"
 
         def fake_print_summary(_results):
             order.append("summary")
 
         with patch.object(qg, "verify_credentials"), patch.object(
-            qg, "discover_issues", return_value=[issue]
+            qg, "discover_issues", return_value=_issues(1)
         ), patch.object(qg, "enrich_issues_with_child_epics"), patch.object(
             qg, "write_artifacts", side_effect=fake_write_artifacts
         ), patch.object(
@@ -134,3 +182,88 @@ class TestSummaryPrintDoesNotAbortRun:
             qg.main(["--config", cfg])
 
         assert order == ["artifacts", "summary"]
+
+    def test_main_invokes_restore_blocking_stdio(
+        self, monkeypatch, tmp_path
+    ):
+        """Wiring guard: deleting the call in main() must fail a test.
+
+        The main() tests run under capsys, where the helper silently
+        no-ops — without this test nothing pins that main() calls it at
+        all.
+        """
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        mocks = _patched_main_mocks(_issues(1))
+        with patch.object(
+            qg, "_restore_blocking_stdio"
+        ) as mock_restore, mocks[0], mocks[1], mocks[2], mocks[3], mocks[4]:
+            qg.main(["--config", cfg])
+        assert mock_restore.called
+
+
+class TestPersistentStreamFailure:
+    """A stream that keeps failing after the guarded summary print.
+
+    The guard must neutralize stdout (redirect) so later prints in the
+    Jira write loop cannot re-raise — a re-raise inside the loop's
+    per-issue except would mislabel successful writes as failures, and
+    an unguarded stderr print there could abort the remaining issues.
+    """
+
+    def test_stdout_keeps_failing_through_write_loop(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        flaky = _BrokenStream(io.StringIO())
+
+        def break_and_raise(_results):
+            flaky.broken = True  # stdout stays broken from here on
+            raise BlockingIOError(
+                11, "write could not complete without blocking"
+            )
+
+        monkeypatch.setattr(qg.sys, "stdout", flaky)
+        mocks = _patched_main_mocks(_issues(3))
+        with mocks[0], mocks[1], mocks[2], patch.object(
+            qg, "print_summary", side_effect=break_and_raise
+        ), mocks[3] as mock_write_artifacts, mocks[4] as mock_write_gate:
+            qg.main(["--config", cfg])  # must not raise
+
+        assert mock_write_artifacts.called
+        assert mock_write_gate.call_count == 3
+        err = capsys.readouterr().err
+        assert "summary output failed" in err
+        # No successful write may be reported as a Jira failure.
+        assert "Jira write failed" not in err
+
+    def test_broken_stderr_does_not_abort_writes(
+        self, monkeypatch, tmp_path
+    ):
+        """The recovery warning itself failing must not stop the writes."""
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example")
+        monkeypatch.setenv("JIRA_USER", "bot@example.com")
+        monkeypatch.setenv("JIRA_TOKEN", "token-value")
+        cfg = _write_config(tmp_path)
+        monkeypatch.setattr(
+            qg.sys, "stderr", _BrokenStream(io.StringIO(), )
+        )
+        # Break stderr for good before main() starts.
+        qg.sys.stderr.broken = True
+        mocks = _patched_main_mocks(_issues(2))
+        with mocks[0], mocks[1], mocks[2], patch.object(
+            qg,
+            "print_summary",
+            side_effect=BlockingIOError(
+                11, "write could not complete without blocking"
+            ),
+        ), mocks[3] as mock_write_artifacts, mocks[4] as mock_write_gate:
+            qg.main(["--config", cfg])  # must not raise
+
+        assert mock_write_artifacts.called
+        assert mock_write_gate.call_count == 2
