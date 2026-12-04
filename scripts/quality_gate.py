@@ -458,24 +458,35 @@ def compute_checks_version(hard_checks_config):
 def _format_fpdor_score_line(check_results, verdict):
     """Build Org Pulse–aligned score summary for gate comments."""
     score = compute_fpdor_score(check_results)
+    # N/A items are counted as passing, so say so when any exist to keep the
+    # arithmetic readable ("6/7 (1 N/A counted as pass, 1 FAIL)").
+    na_note = (
+        f"{score['na_count']} N/A counted as pass"
+        if score["na_count"] else "0 N/A"
+    )
     if score["error_count"]:
         return (
             f"**Score: {score['passed_count']}/{score['total_count']}** "
-            f"({score['na_count']} N/A, {score['fail_count']} FAIL, "
+            f"({na_note}, {score['fail_count']} FAIL, "
             f"{score['error_count']} ERROR)"
         )
     return (
         f"**Score: {score['passed_count']}/{score['total_count']}** "
-        f"({score['na_count']} N/A, {score['fail_count']} FAIL)"
+        f"({na_note}, {score['fail_count']} FAIL)"
     )
 
 
 def build_gate_comment(issue, check_results, verdict, label_config,
-                       checks_version=""):
+                       checks_version="", observed_only=False):
     """Build a deterministic gate result comment in markdown."""
-    status = {"pass": "PASS", "fail": "FAIL", "error": "ERROR"}.get(
-        verdict, "FAIL")
-    if verdict == "pass":
+    if observed_only:
+        status = "INCOMPLETE"
+    else:
+        status = {"pass": "PASS", "fail": "FAIL", "error": "ERROR"}.get(
+            verdict, "FAIL")
+    if observed_only:
+        label = "none (observation only — Target Version not set)"
+    elif verdict == "pass":
         label = label_config["gate_pass"]
     elif verdict == "fail":
         label = label_config["gate_fail"]
@@ -498,7 +509,10 @@ def build_gate_comment(issue, check_results, verdict, label_config,
             r for r in check_results
             if not r.passed and not r.not_applicable and not r.infra_error
         ]
-        lines.append(f"{len(failed)} check(s) failed.")
+        if observed_only:
+            lines.append(f"{len(failed)} check(s) not yet satisfied.")
+        else:
+            lines.append(f"{len(failed)} check(s) failed.")
     lines.append("")
 
     lines.append("Checks ordered by importance (critical first).")
@@ -532,13 +546,21 @@ def build_gate_comment(issue, check_results, verdict, label_config,
         f"QG1-FP: {compute_result_fingerprint(check_results, verdict, checks_version)}"
     )
 
-    if verdict == "fail":
+    if verdict == "fail" and not observed_only:
         lines.append("")
         lines.append(
             "To resolve: fix the failing checks above in Jira. "
             "The next pipeline run will re-evaluate automatically and "
             "update this comment and labels only if the result changes or "
             "the gate labels don't match yet."
+        )
+
+    if observed_only:
+        lines.append("")
+        lines.append(
+            "This Feature has no Target Version, so QG1 is reporting the "
+            "gaps above without applying a readiness label. It will be "
+            "scored normally once a Target Version is set."
         )
 
     return "\n".join(lines)
@@ -706,13 +728,39 @@ def post_gate_comment(server, user, token, issue_key, comment_md,
         add_comment(server, user, token, issue_key, comment_adf)
 
 
+def _blank_field_value(value) -> bool:
+    """True when a Jira field value is absent or empty."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, dict)):
+        return not value
+    return False
+
+
+def is_observation_only(issue, config) -> bool:
+    """True when the issue should be reported without a readiness label.
+
+    A Feature with no Target Version has not entered planning. It is still
+    evaluated and its gap table posted, but scoring it as failed readiness
+    would flood the first run with labels for Features nobody has scheduled.
+    """
+    jql_cfg = (config or {}).get("jql") or {}
+    if not jql_cfg.get("observation_only_when_no_target_version"):
+        return False
+    fields = (issue or {}).get("fields") or {}
+    return _blank_field_value(fields.get("customfield_10855"))
+
+
 def write_issue_gate_result(server, user, token, issue, results, label_config,
-                            checks_version=""):
+                            checks_version="", observed_only=False):
     """Apply labels + gate comment for one issue.
 
     Returns "skipped" when fingerprint/labels are unchanged or when the
     verdict is an infrastructure ``error`` (labels must stay unchanged),
-    else "written".
+    else "written". ``observed_only`` posts the comment but applies no
+    readiness label.
     """
     from scripts.jira_utils import get_comments
 
@@ -727,13 +775,18 @@ def write_issue_gate_result(server, user, token, issue, results, label_config,
     own_id, own_text = _find_gate_comment(
         server, user, token, key, owned_by_self=True, comments=comments)
     existing_fp = extract_fingerprint(own_text)
-    if should_skip_jira_write(
+    if observed_only:
+        if existing_fp and existing_fp.lower() == new_fp.lower():
+            return "skipped"
+    elif should_skip_jira_write(
             existing_fp, new_fp, current_labels, verdict, label_config):
         return "skipped"
-    apply_verdict_label(
-        server, user, token, key, current_labels, verdict, label_config)
+    if not observed_only:
+        apply_verdict_label(
+            server, user, token, key, current_labels, verdict, label_config)
     comment_md = build_gate_comment(
-        issue, results, verdict, label_config, checks_version=checks_version)
+        issue, results, verdict, label_config, checks_version=checks_version,
+        observed_only=observed_only)
     post_gate_comment(
         server, user, token, key, comment_md, existing_id=own_id)
     return "written"
@@ -956,13 +1009,18 @@ def main(argv=None):
                     file=sys.stderr,
                 )
                 continue
+            observed_only = is_observation_only(issue, config)
             try:
                 outcome = write_issue_gate_result(
                     server, user, token, issue, results, label_config,
-                    checks_version=checks_version)
+                    checks_version=checks_version,
+                    observed_only=observed_only)
                 if outcome == "skipped":
                     print(f"  {key}: {verdict.upper()}"
                           f" (unchanged, skip write)")
+                elif observed_only:
+                    print(f"  {key}: {verdict.upper()}"
+                          f" → comment applied (observation only, no label)")
                 else:
                     print(f"  {key}: {verdict.upper()}"
                           f" → label + comment applied")

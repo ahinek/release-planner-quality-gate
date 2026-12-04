@@ -23,7 +23,7 @@ changed and why, without restating the operational checklist.
 | 4 | **Assignee** | PM assigns; Assignee verifies | The person accountable for delivery. Formerly "Delivery Owner" — renamed to match the Jira field. |
 | 5 | **Product Documentation Required** | Product Manager | Yes or no. Formerly "Docs Impact" — renamed to match the Jira field. |
 | 6 | **Feature Human Signoff** | Assignee | The Assignee worked through the quality gate and applied `strat-creator-human-sign-off`. |
-| 7 | **Fix Version** *(new)* | Assignee | Set last, once epics exist. The Assignee's statement that scoping is understood and complete. |
+| 7 | **Fix Version** *(new)* | Assignee | Set last, once epics exist. The Assignee's statement that scoping is understood and complete. Only required once a Target Version exists. |
 
 ## What Feature Human Signoff covers
 
@@ -123,6 +123,12 @@ Two timings to know:
 A Feature with no Target Version now appears with that item marked FAIL, rather
 than being skipped. Previously it received no comment at all, which read as "the
 gate isn't running."
+
+These unplanned Features are reported as **INCOMPLETE**, not FAIL: the table
+lists the gaps, but no pass/fail label is applied, because a Feature nobody has
+scheduled is not failing readiness. The same applies to Fix Version, which shows
+N/A until a Target Version exists. Both are scored and labelled normally once
+the Feature is planned.
 
 ## Rollout
 

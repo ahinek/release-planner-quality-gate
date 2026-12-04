@@ -127,6 +127,42 @@ class TestComputeFpdorScore:
 
 # --- FieldPresentCheck ---
 
+class TestRequiredFieldDependency:
+    def _check(self):
+        return instantiate_checks([{
+            "name": "has_fix_version",
+            "type": "field_present",
+            "fields": ["fixVersions"],
+            "requires_field": "customfield_10855",
+        }])[0]
+
+    def test_na_when_required_field_missing(self):
+        result = self._check().evaluate({"fields": {}})
+        assert result.passed
+        assert result.not_applicable
+        assert "requires Target Version" in result.details
+
+    def test_fails_when_required_field_present_and_target_missing(self):
+        result = self._check().evaluate({
+            "fields": {"customfield_10855": [{"name": "3.7 GA RHOAI RELEASE"}]},
+        })
+        assert not result.passed
+        assert not result.not_applicable
+        assert "fixVersions" in result.details
+
+    def test_passes_when_both_present(self):
+        result = self._check().evaluate({
+            "fields": {
+                "customfield_10855": [{"name": "3.7 GA RHOAI RELEASE"}],
+                "fixVersions": [{"name": "3.7 GA RHOAI RELEASE"}],
+            },
+        })
+        assert result.passed
+        assert not result.not_applicable
+
+
+
+
 class TestFieldPresentCheck:
     def _make_config(self, fields, auto_fix=None):
         cfg = {"name": "has_rice", "type": "field_present", "fields": fields}

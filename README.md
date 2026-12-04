@@ -17,7 +17,7 @@ why — is documented in [docs/WHAT-CHANGED.md](docs/WHAT-CHANGED.md).
 | 4 | Assignee (Delivery Owner) | `assignee` is set |
 | 5 | Feature Human Signoff | `strat-creator-human-sign-off` label is present |
 | 6 | Product Documentation Required | Yes/No field is set; if Yes, the `Documentation` component is required |
-| 7 | Fix Version | `fixVersions` is set |
+| 7 | Fix Version | `fixVersions` is set; N/A until Target Version is set |
 
 `strat-creator-human-sign-off` is required for every in-scope Feature,
 regardless of source. The label attests that the Assignee has confirmed
@@ -71,6 +71,12 @@ Features with a blank Target Version are also in scope
 comment reporting it rather than disappearing from discovery. If the calendar
 resolves no versions at all, discovery still fails closed — it never widens to
 the whole backlog just because blank Target Versions are allowed.
+
+Blank-Target-Version Features are **observation only**
+(`observation_only_when_no_target_version`): they receive the gap table and a
+`QG1-FP` fingerprint, but no `rp-qg1-pass`/`rp-qg1-fail` label, because a
+Feature that has not entered planning is not failing readiness. Once a Target
+Version is set, it is scored and labelled normally on the next run.
 
 Features remain in RHAISTRAT. Engineering Epics and lower-level work may live in
 other projects; QG1 does not inspect them.

@@ -32,6 +32,10 @@ jql:
   # silently skipped. Ignored when the calendar resolves no versions
   # (that case still fails closed rather than scanning the backlog).
   include_blank_target_version: true
+  # A Feature with no Target Version has not entered planning. It is still
+  # evaluated and its gap table posted, but QG1 applies no readiness label:
+  # unplanned is not the same as failed readiness.
+  observation_only_when_no_target_version: true
   # Do not list rp-qg1-pass here. Prior passes must be re-evaluated when
   # hard-check criteria change; fingerprint skip avoids redundant Jira writes.
   # Optional opt-out labels (e.g. rp-qg1-skip) may be listed if needed.
@@ -87,6 +91,9 @@ checks:
       type: field_present
       fields:
         - fixVersions          # Fix Version
+      # N/A until a Target Version exists: a Feature nobody has scheduled
+      # cannot be expected to carry a Fix Version.
+      requires_field: customfield_10855
 
   # Retired 2026-12-02. These definitions are preserved for reference and
   # potential future restoration, but are never instantiated, evaluated,
