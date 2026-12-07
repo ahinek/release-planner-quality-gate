@@ -15,12 +15,17 @@ why — is documented in [docs/WHAT-CHANGED.md](docs/WHAT-CHANGED.md).
 | 2 | Target Version | `customfield_10855` is set |
 | 3 | Release Type | `customfield_10851` is set |
 | 4 | Assignee (Delivery Owner) | `assignee` is set |
-| 5 | Feature Human Signoff | `strat-creator-human-sign-off` label is present |
+| 5 | Feature Human Signoff | `strat-creator-human-sign-off` label is present (AI First Features; N/A for Legacy) |
 | 6 | Product Documentation Required | Yes/No field is set; if Yes, the `Documentation` component is required |
 | 7 | Fix Version | `fixVersions` is set; N/A until Target Version is set |
 
-`strat-creator-human-sign-off` is required for every in-scope Feature,
-regardless of source. The label attests that the Assignee has confirmed
+`strat-creator-human-sign-off` is required for every in-scope **AI First**
+Feature (anything carrying a `strat-creator-*` label). Legacy Features evaluate
+the check as N/A: they never carried this label, and requiring it retroactively
+would fail Features whose owners changed nothing. A Legacy Feature therefore
+fails only on the other six criteria.
+
+For AI First Features the label attests that the Assignee has confirmed
 requirements clarity, risks and assumptions, architectural alignment,
 acceptance criteria, and components/cross-team impacts, and authorizes Epic
 Creator to generate Epics. QG1 does not inspect or wait for child Epics.

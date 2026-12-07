@@ -294,9 +294,11 @@ class TestLoadConfig:
         assert by_name["has_delivery_owner"]["fields"] == ["assignee"]
         assert by_name["has_sign_off"]["labels"] == [
             "strat-creator-human-sign-off"]
-        assert "ai_first_only" not in by_name["has_sign_off"]
+        # Legacy Features must stay exempt: the label predates them.
+        assert by_name["has_sign_off"]["ai_first_only"] is True
         assert by_name["has_docs_impact"]["type"] == "docs_impact"
         assert by_name["has_fix_version"]["fields"] == ["fixVersions"]
+        assert by_name["has_fix_version"]["requires_field"] == "customfield_10855"
 
     def test_retired_checks_are_preserved_but_inactive(self):
         config = load_config()

@@ -22,13 +22,18 @@ changed and why, without restating the operational checklist.
 | 3 | **Release Type** | Product Manager | DP, TP, or GA. This selection triggers the automated onboarding epic. |
 | 4 | **Assignee** | PM assigns; Assignee verifies | The person accountable for delivery. Formerly "Delivery Owner" — renamed to match the Jira field. |
 | 5 | **Product Documentation Required** | Product Manager | Yes or no. Formerly "Docs Impact" — renamed to match the Jira field. |
-| 6 | **Feature Human Signoff** | Assignee | The Assignee worked through the quality gate and applied `strat-creator-human-sign-off`. |
+| 6 | **Feature Human Signoff** | Assignee | The Assignee worked through the quality gate and applied `strat-creator-human-sign-off`. Required for AI First Features; N/A for Legacy. |
 | 7 | **Fix Version** *(new)* | Assignee | Set last, once epics exist. The Assignee's statement that scoping is understood and complete. Only required once a Target Version exists. |
 
 ## What Feature Human Signoff covers
 
 Signoff is the single quality gate, and the reason it is the most important item
-on the list. The Assignee reviews the feature and confirms:
+on the list. It applies to AI First Features. Legacy Features are exempt: they
+never carried the label, and requiring it retroactively would fail Features
+whose owners changed nothing. A Legacy Feature fails only on the other six
+criteria.
+
+For an AI First Feature, the Assignee reviews it and confirms:
 
 - **Components** identified by the tool are accurate (and adds any missing ones)
 - **Requirements** are clear and understandable

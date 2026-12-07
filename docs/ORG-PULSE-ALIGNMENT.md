@@ -14,7 +14,8 @@ a fixed denominator and display the same assessed version of a Feature in the
 6. Product Documentation Required
 7. Fix Version
 
-Feature Human Signoff is required for every in-scope Feature. The label covers
+Feature Human Signoff is required for every in-scope AI First Feature and is
+N/A for Legacy Features, which never carried the label. The label covers
 requirements clarity, risks and assumptions, architectural alignment,
 acceptance criteria, components/cross-team impacts, and authorization to create
 Epics. It does not assert that child Epics already exist.

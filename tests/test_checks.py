@@ -875,12 +875,14 @@ ACTIVE_HARD_CHECKS = [
     {"name": "has_delivery_owner", "type": "field_present",
      "fields": ["assignee"]},
     {"name": "has_sign_off", "type": "label_present",
+     "ai_first_only": True,
      "labels": ["strat-creator-human-sign-off"]},
     {"name": "has_docs_impact", "type": "docs_impact",
      "docs_required_field": "customfield_10665",
      "documentation_component": "Documentation"},
     {"name": "has_fix_version", "type": "field_present",
-     "fields": ["fixVersions"]},
+     "fields": ["fixVersions"],
+     "requires_field": "customfield_10855"},
 ]
 
 FULL_PASSING_ISSUE = {
@@ -924,7 +926,7 @@ class TestInstantiateChecks:
         assert compute_verdict(results) == "pass"
         assert all(r.passed for r in results)
 
-    def test_legacy_feature_requires_sign_off_label(self):
+    def test_legacy_feature_sign_off_is_not_applicable(self):
         checks = instantiate_checks(ACTIVE_HARD_CHECKS)
         issue = {
             "key": "AIPCC-LEGACY",
@@ -934,9 +936,25 @@ class TestInstantiateChecks:
             },
         }
         results = [c.evaluate(issue) for c in checks]
+        sign_off = [r for r in results if r.name == "has_sign_off"][0]
+        assert sign_off.passed
+        assert sign_off.not_applicable
+        assert compute_verdict(results) == "pass"
+
+    def test_ai_first_feature_requires_sign_off_label(self):
+        checks = instantiate_checks(ACTIVE_HARD_CHECKS)
+        issue = {
+            "key": "RHAISTRAT-200",
+            "fields": {
+                **LEGACY_PASSING_ISSUE["fields"],
+                "labels": ["strat-creator-draft"],
+            },
+        }
+        results = [c.evaluate(issue) for c in checks]
         assert compute_verdict(results) == "fail"
         sign_off = [r for r in results if r.name == "has_sign_off"][0]
         assert not sign_off.passed
+        assert not sign_off.not_applicable
 
     def test_missing_fix_version_fails(self):
         checks = instantiate_checks(ACTIVE_HARD_CHECKS)

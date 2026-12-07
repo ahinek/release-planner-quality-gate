@@ -77,8 +77,13 @@ checks:
     # attests to requirements clarity, risks/assumptions, architectural
     # alignment, acceptance criteria, components/cross-team impacts, and
     # authorization to create Epics. QG1 does not inspect child Epics.
+    # Required for AI First Features (anything carrying a strat-creator-*
+    # label). Legacy Features evaluate N/A: they never carried this label,
+    # and requiring it retroactively would fail Features whose owners
+    # changed nothing.
     - name: has_sign_off
       type: label_present
+      ai_first_only: true
       labels:
         - strat-creator-human-sign-off
 
