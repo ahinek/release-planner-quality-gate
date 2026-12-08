@@ -170,6 +170,8 @@ Two production incidents ran **green while doing nothing**: the stale-calendar w
 
 Zero-issue `run-data.json` is still written (and pushed to the archive) before exiting, so the audit trail is unchanged — only the exit status and stderr now tell the truth.
 
+**Degraded output (exit 0):** if stdout fails while printing the end-of-run summary — e.g. a non-blocking fd whose pipe buffer fills (the 2026-11-20 → 2026-12-03 crash window) — the run prints one `WARNING: summary output failed (...)` line to stderr, redirects stdout to a discard sink, and continues: `run-data.json` is already on disk and all labels/comments are still applied. The job stays green because the artifact and the Jira writes are the product; the summary can be rebuilt from the artifact. Error-path stderr diagnostics are likewise best-effort and can never abort the write loop.
+
 ## Testing
 
 ```bash

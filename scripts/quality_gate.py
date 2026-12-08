@@ -201,13 +201,13 @@ def enrich_issues_with_child_epics(issues, config, server, user, token):
         # 4xx (except rate-limit) are client/config bugs and must propagate.
         if exc.code < 500 and exc.code != 429:
             raise
-        print(f"Child Epic lookup failed: {exc}", file=sys.stderr)
+        _eprint(f"Child Epic lookup failed: {exc}")
         for issue in issues:
             issue[CHILD_EPICS_ATTR] = None
         return False
     except urllib.error.URLError as exc:
         # Network / DNS / connection failures after retries.
-        print(f"Child Epic lookup failed: {exc}", file=sys.stderr)
+        _eprint(f"Child Epic lookup failed: {exc}")
         for issue in issues:
             issue[CHILD_EPICS_ATTR] = None
         return False
@@ -613,10 +613,9 @@ def post_gate_comment(server, user, token, issue_key, comment_md,
         except urllib.error.HTTPError as e:
             if e.code not in (400, 403):
                 raise
-            print(
+            _eprint(
                 f"  {issue_key}: cannot edit comment {existing_id} "
-                f"(HTTP {e.code}); posting a new comment instead",
-                file=sys.stderr,
+                f"(HTTP {e.code}); posting a new comment instead"
             )
             add_comment(server, user, token, issue_key, comment_adf)
     else:
@@ -759,7 +758,66 @@ def print_summary(results_by_issue):
     print(f"{'='*70}\n")
 
 
+def _restore_blocking_stdio():
+    """Best-effort restore of blocking mode on inherited stdio fds.
+
+    In CI the gate inherits stdout/stderr that an earlier subprocess in
+    the same job may have left in O_NONBLOCK. Python then raises
+    BlockingIOError on EAGAIN instead of blocking when the runner's log
+    drain falls behind, and an unhandled one in print_summary() killed
+    eight nightly runs after evaluation but before run-data.json and the
+    Jira gate writes (2026-11-20 → 2026-12-03, CC-149). Restoring
+    blocking mode makes a slow log consumer slow the job instead of
+    failing it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            os.set_blocking(stream.fileno(), True)
+        except (AttributeError, NotImplementedError, OSError, ValueError):
+            # Replaced streams (test capture, redirections) or platforms
+            # without os.set_blocking: best effort only.
+            pass
+
+
+class _NullSink:
+    """Minimal discard stream: no fd, no encoding — cannot fail."""
+
+    def write(self, _s):
+        return len(_s)
+
+    def flush(self):
+        pass
+
+
+def _discard_stream():
+    """A stdout/stderr replacement that drops output without failing.
+
+    Prefers /dev/null (real fd semantics); falls back to an in-process
+    null sink when the open itself fails (e.g. fd exhaustion) so the
+    neutralization can never reintroduce the abort it exists to prevent.
+    """
+    try:
+        return open(os.devnull, "w", encoding="utf-8")
+    except OSError:
+        return _NullSink()
+
+
+def _eprint(msg):
+    """Best-effort stderr print: a broken stderr must never abort the run.
+
+    Error-path diagnostics are worthless if printing them can kill the
+    batch. If stderr is failing, neutralize it (so its own shutdown
+    flush cannot re-produce the exit-120 signature on fd 2) — those
+    bytes were already undeliverable.
+    """
+    try:
+        print(msg, file=sys.stderr)
+    except (OSError, ValueError):
+        sys.stderr = _discard_stream()
+
+
 def main(argv=None):
+    _restore_blocking_stdio()
     parser = argparse.ArgumentParser(
         description="Release Quality Gate 1: Feature Definition of Ready for Planning"
     )
@@ -793,31 +851,28 @@ def main(argv=None):
         run_data = build_run_data({}, config, args.dry_run, mode, args.issue)
         write_artifacts(run_data)
         if args.issue:
-            print(
+            _eprint(
                 f"ISSUE NOT FOUND: {args.issue} is not visible to these "
-                f"credentials (or does not exist).",
-                file=sys.stderr,
+                f"credentials (or does not exist)."
             )
             sys.exit(5)
         versions = resolve_discovery_target_versions(config)
         if versions:
-            print(
+            _eprint(
                 "ANOMALY: discovery returned 0 issues while the release "
                 f"calendar resolves {len(versions)} target version(s) "
                 "(e.g. "
                 f"{versions[0]}). Either the credentials lost visibility "
                 "(Jira serves anonymous search results as HTTP 200 with "
                 "zero rows) or Jira search is degraded — this should not "
-                "happen with a live calendar.",
-                file=sys.stderr,
+                "happen with a live calendar."
             )
             sys.exit(3)
-        print(
+        _eprint(
             "CALENDAR EXPIRED: the release calendar resolved no target "
             "versions, so discovery fail-closed to the never-match "
             "sentinel and matched nothing. Update "
-            "config/release-calendar.json with the next cycle's events.",
-            file=sys.stderr,
+            "config/release-calendar.json with the next cycle's events."
         )
         sys.exit(4)
 
@@ -866,10 +921,7 @@ def main(argv=None):
             except Exception as exc:
                 # Isolate per-ticket failures so one RICE write cannot abort
                 # the run before artifacts / gate labels are produced.
-                print(
-                    f"  {rec.ticket}: RICE write failed: {exc}",
-                    file=sys.stderr,
-                )
+                _eprint(f"  {rec.ticket}: RICE write failed: {exc}")
 
         # Re-fetch and re-evaluate issues that got RICE written.
         # Description signals are deterministic from the description field;
@@ -881,9 +933,8 @@ def main(argv=None):
                 issue = get_issue(server, user, token, rec.ticket,
                                  fields=fields)
                 if not issue:
-                    print(
-                        f"  {rec.ticket}: refetch failed after RICE write",
-                        file=sys.stderr,
+                    _eprint(
+                        f"  {rec.ticket}: refetch failed after RICE write"
                     )
                     continue
                 refetched.append(issue)
@@ -898,17 +949,42 @@ def main(argv=None):
                             issues[i] = issue
                             break
 
-    print_summary(results_by_issue)
-
-    # Emit artifacts before gate label/comment writes so CI still gets
-    # run-data.json if a later write crashes the process. RICE writes above
-    # are also isolated per ticket for the same reason. Child-Epic lookup
-    # failures are isolated too (enrich sets _child_epics=None) and must
-    # not flip Jira labels — see should_suppress_gate_write().
+    # Emit artifacts before the summary print and the gate label/comment
+    # writes so CI still gets run-data.json even if a later output or
+    # write crashes the process. RICE writes above are also isolated per
+    # ticket for the same reason. Child-Epic lookup failures are isolated
+    # too (enrich sets _child_epics=None) and must not flip Jira labels —
+    # see should_suppress_gate_write().
     run_data = build_run_data(
         results_by_issue, config, args.dry_run, mode, args.issue)
     artifact_path = write_artifacts(run_data)
-    print(f"Artifacts written to {artifact_path}")
+
+    # The summary print is the job's largest output burst (~470 rows, up
+    # to ~250 KB) emitted in a tight loop. When the CI runner's log drain
+    # falls behind, a non-blocking stdout turns a slow consumer into
+    # BlockingIOError — eight nightly runs died here, after evaluation
+    # but before the Jira writes below (2026-11-20 → 2026-12-03, CC-149).
+    # _restore_blocking_stdio() removes the EAGAIN case when it succeeds
+    # (nothing in this process re-sets the flag; in principle another
+    # process sharing the fd could). This guard keeps a summary-path
+    # output failure non-fatal: the summary print must never abort the
+    # run before the gate labels are applied.
+    try:
+        print(f"Artifacts written to {artifact_path}")
+        print_summary(results_by_issue)
+        sys.stdout.flush()
+    except (OSError, ValueError) as exc:
+        _eprint(
+            f"WARNING: summary output failed ({exc!r}); "
+            "continuing with gate writes"
+        )
+        # A stream that just failed stays failed: buffered bytes remain
+        # and every later print would re-raise — mislabeling successful
+        # Jira writes as failures in the log, and failing again at
+        # interpreter shutdown (the 2026-12-02 exit-120 signature).
+        # Redirect stdout so all later output in this process is dropped
+        # instead; the artifact and the Jira writes are the product.
+        sys.stdout = _discard_stream()
 
     # Apply verdict labels and post gate comment (full run only).
     # Skip Jira writes when the result fingerprint is unchanged and labels
@@ -928,9 +1004,8 @@ def main(argv=None):
                     "child Epic enrichment failed" if suppress
                     else "infrastructure error"
                 )
-                print(
-                    f"  {key}: skip write ({reason}; labels unchanged)",
-                    file=sys.stderr,
+                _eprint(
+                    f"  {key}: skip write ({reason}; labels unchanged)"
                 )
                 continue
             try:
@@ -944,7 +1019,7 @@ def main(argv=None):
                     print(f"  {key}: {verdict.upper()}"
                           f" → label + comment applied")
             except Exception as exc:
-                print(f"  {key}: Jira write failed: {exc}", file=sys.stderr)
+                _eprint(f"  {key}: Jira write failed: {exc}")
     else:
         for key, results in results_by_issue.items():
             verdict = compute_verdict(results)
