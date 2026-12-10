@@ -895,7 +895,66 @@ def print_summary(results_by_issue):
     print(f"{'='*70}\n")
 
 
+def _restore_blocking_stdio():
+    """Best-effort restore of blocking mode on inherited stdio fds.
+
+    In CI the gate inherits stdout/stderr that an earlier subprocess in
+    the same job may have left in O_NONBLOCK. Python then raises
+    BlockingIOError on EAGAIN instead of blocking when the runner's log
+    drain falls behind, and an unhandled one in print_summary() killed
+    eight nightly runs after evaluation but before run-data.json and the
+    Jira gate writes (2026-11-20 → 2026-12-03, CC-149). Restoring
+    blocking mode makes a slow log consumer slow the job instead of
+    failing it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            os.set_blocking(stream.fileno(), True)
+        except (AttributeError, NotImplementedError, OSError, ValueError):
+            # Replaced streams (test capture, redirections) or platforms
+            # without os.set_blocking: best effort only.
+            pass
+
+
+class _NullSink:
+    """Minimal discard stream: no fd, no encoding — cannot fail."""
+
+    def write(self, _s):
+        return len(_s)
+
+    def flush(self):
+        pass
+
+
+def _discard_stream():
+    """A stdout/stderr replacement that drops output without failing.
+
+    Prefers /dev/null (real fd semantics); falls back to an in-process
+    null sink when the open itself fails (e.g. fd exhaustion) so the
+    neutralization can never reintroduce the abort it exists to prevent.
+    """
+    try:
+        return open(os.devnull, "w", encoding="utf-8")
+    except OSError:
+        return _NullSink()
+
+
+def _eprint(msg):
+    """Best-effort stderr print: a broken stderr must never abort the run.
+
+    Error-path diagnostics are worthless if printing them can kill the
+    batch. If stderr is failing, neutralize it (so its own shutdown
+    flush cannot re-produce the exit-120 signature on fd 2) — those
+    bytes were already undeliverable.
+    """
+    try:
+        print(msg, file=sys.stderr)
+    except (OSError, ValueError):
+        sys.stderr = _discard_stream()
+
+
 def main(argv=None):
+    _restore_blocking_stdio()
     parser = argparse.ArgumentParser(
         description="Release Quality Gate 1: Feature Definition of Ready for Planning"
     )
@@ -981,14 +1040,25 @@ def main(argv=None):
         results = evaluate_issue(issue, checks)
         results_by_issue[key] = results
 
-    print_summary(results_by_issue)
-
-    # Emit artifacts before gate label/comment writes so CI still gets
-    # run-data.json if a later write crashes the process.
+    # Emit artifacts before the summary print and the gate label/comment
+    # writes so CI still gets run-data.json even if a later output or
+    # write crashes the process.
     run_data = build_run_data(
         results_by_issue, config, args.dry_run, mode, args.issue)
     artifact_path = write_artifacts(run_data)
-    print(f"Artifacts written to {artifact_path}")
+
+    # The summary print is the job's largest output burst. Keep a failed
+    # stdout from aborting the run before gate labels are applied.
+    try:
+        print(f"Artifacts written to {artifact_path}")
+        print_summary(results_by_issue)
+        sys.stdout.flush()
+    except (OSError, ValueError) as exc:
+        _eprint(
+            f"WARNING: summary output failed ({exc!r}); "
+            "continuing with gate writes"
+        )
+        sys.stdout = _discard_stream()
 
     # Apply verdict labels and post gate comment (full run only).
     # Skip Jira writes when the result fingerprint is unchanged and labels
@@ -1002,11 +1072,14 @@ def main(argv=None):
             key = issue["key"]
             results = results_by_issue[key]
             verdict = compute_verdict(results)
-            if verdict == "error":
-                print(
-                    f"  {key}: skip write (infrastructure error; "
-                    "labels unchanged)",
-                    file=sys.stderr,
+            suppress = should_suppress_gate_write(issue, config)
+            if suppress or verdict == "error":
+                reason = (
+                    "child Epic enrichment failed" if suppress
+                    else "infrastructure error"
+                )
+                _eprint(
+                    f"  {key}: skip write ({reason}; labels unchanged)"
                 )
                 continue
             observed_only = is_observation_only(issue, config)
@@ -1025,7 +1098,7 @@ def main(argv=None):
                     print(f"  {key}: {verdict.upper()}"
                           f" → label + comment applied")
             except Exception as exc:
-                print(f"  {key}: Jira write failed: {exc}", file=sys.stderr)
+                _eprint(f"  {key}: Jira write failed: {exc}")
     else:
         for key, results in results_by_issue.items():
             verdict = compute_verdict(results)

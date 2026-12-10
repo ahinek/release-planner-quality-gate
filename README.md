@@ -142,13 +142,30 @@ external GitLab `qg1-batch` runner, currently documented as running daily at
 - The fingerprint includes a hash of the active check configuration, so a
   checklist change forces revalidation.
 
-## Development
+## Failure modes (loud exits)
+
+Two production incidents ran **green while doing nothing**: the stale-calendar window (2026-10-24 → 2026-11-11) and the revoked-credential window (2026-11-15 → 2026-11-16). The second was silent because Jira Cloud's search endpoint degrades invalid Basic credentials to *anonymous* — HTTP 200 with zero rows, not 401 — so an empty search is indistinguishable from an empty backlog. The gate now fails loudly instead:
+
+| Exit code | Condition | Meaning |
+|---|---|---|
+| 2 | `GET /rest/api/3/myself` rejected the credentials at startup | Dead/rotated token; search would silently return zero issues as anonymous |
+| 3 | Discovery returned 0 issues while the release calendar resolves ≥1 target version | Credentials lost visibility, or Jira search is degraded — anomalous with a live calendar |
+| 4 | Discovery returned 0 issues because the calendar resolved no target versions | Calendar expired; discovery fail-closed to the never-match sentinel — update `config/release-calendar.json` |
+| 5 | `--issue KEY` not found or not visible to these credentials | Single-issue mode |
+
+Zero-issue `run-data.json` is still written (and pushed to the archive) before exiting, so the audit trail is unchanged — only the exit status and stderr now tell the truth.
+
+**Degraded output (exit 0):** if stdout fails while printing the end-of-run summary — e.g. a non-blocking fd whose pipe buffer fills (the 2026-11-20 → 2026-12-03 crash window) — the run prints one `WARNING: summary output failed (...)` line to stderr, redirects stdout to a discard sink, and continues: `run-data.json` is already on disk and all labels/comments are still applied. The job stays green because the artifact and the Jira writes are the product; the summary can be rebuilt from the artifact. Error-path stderr diagnostics are likewise best-effort and can never abort the write loop.
+
+## Testing
 
 ```bash
 make test
 make test-unit
 make test-integration
 ```
+
+Integration tests use [jira-emulator](https://github.com/ederign/jira-emulator) — an in-memory Jira server that starts per-session and resets state per-test. No real Jira credentials are needed for tests.
 
 Project layout:
 
