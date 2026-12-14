@@ -17,6 +17,7 @@ from scripts.quality_gate import (
     validate_active_checks,
     ACTIVE_CHECK_NAMES,
 )
+import scripts.quality_gate as qg
 from scripts.jira_utils import fetch_child_epics_by_parent
 from scripts.checks import (
     CheckResult,
@@ -286,8 +287,23 @@ class TestLoadConfig:
         validate_active_checks(config)
 
     def test_active_check_shapes(self):
+        """Pin name -> type (and key args) for every active check.
+
+        Name-set validation alone lets a type swap through CI, e.g.
+        ``{"name": "has_fix_version", "type": "has_child_epics"}``.
+        """
         config = load_config()
         by_name = {c["name"]: c for c in config["checks"]["hard_checks"]}
+        expected_types = {
+            "has_pm": "field_present",
+            "has_target_version": "field_present",
+            "has_release_type": "field_present",
+            "has_delivery_owner": "field_present",
+            "has_sign_off": "label_present",
+            "has_docs_impact": "docs_impact",
+            "has_fix_version": "field_present",
+        }
+        assert {n: c["type"] for n, c in by_name.items()} == expected_types
         assert by_name["has_pm"]["fields"] == ["customfield_10469"]
         assert by_name["has_target_version"]["fields"] == ["customfield_10855"]
         assert by_name["has_release_type"]["fields"] == ["customfield_10851"]
@@ -296,7 +312,6 @@ class TestLoadConfig:
             "strat-creator-human-sign-off"]
         # Legacy Features must stay exempt: the label predates them.
         assert by_name["has_sign_off"]["ai_first_only"] is True
-        assert by_name["has_docs_impact"]["type"] == "docs_impact"
         assert by_name["has_fix_version"]["fields"] == ["fixVersions"]
         assert by_name["has_fix_version"]["requires_field"] == "customfield_10855"
 
@@ -380,12 +395,14 @@ class TestEvaluateIssue:
             {"name": "has_delivery_owner", "type": "field_present",
              "fields": ["assignee"]},
             {"name": "has_sign_off", "type": "label_present",
+             "ai_first_only": True,
              "labels": ["strat-creator-human-sign-off"]},
             {"name": "has_docs_impact", "type": "docs_impact",
              "docs_required_field": "customfield_10665",
              "documentation_component": "Documentation"},
             {"name": "has_fix_version", "type": "field_present",
-             "fields": ["fixVersions"]},
+             "fields": ["fixVersions"],
+             "requires_field": "customfield_10855"},
         ])
 
     def _issue(self):
@@ -404,9 +421,19 @@ class TestEvaluateIssue:
         results = evaluate_issue(self._issue(), self._checks())
         assert compute_verdict(results) == "pass"
 
-    def test_missing_sign_off_fails_for_legacy_and_ai_first(self):
+    def test_legacy_sign_off_is_not_applicable(self):
+        """Legacy Features never carried the label; they must not fail for it."""
         issue = self._issue()
         issue["fields"]["labels"] = []
+        results = evaluate_issue(issue, self._checks())
+        assert compute_verdict(results) == "pass"
+        sign_off = [r for r in results if r.name == "has_sign_off"][0]
+        assert sign_off.passed
+        assert sign_off.not_applicable
+
+    def test_ai_first_missing_sign_off_fails(self):
+        issue = self._issue()
+        issue["fields"]["labels"] = ["strat-creator-draft"]
         results = evaluate_issue(issue, self._checks())
         assert compute_verdict(results) == "fail"
         sign_off = [r for r in results if r.name == "has_sign_off"][0]
@@ -786,3 +813,99 @@ class TestBuildGateComment:
         )
         assert data["issues"][0]["fpdor"]["passed_count"] == 7
         assert data["issues"][0]["fpdor"]["total_count"] == FPDOR_TOTAL_COUNT
+
+
+# --- observation-only visibility (run data + summary) ---
+
+class TestObservationOnlyRunData:
+    def test_incomplete_counted_separately_from_fail(self):
+        results = {
+            "RHAISTRAT-1": [CheckResult("has_target_version", False, "missing")],
+            "RHAISTRAT-2": [CheckResult("has_target_version", False, "missing")],
+        }
+        data = build_run_data(
+            results, {}, dry_run=True, mode="batch",
+            observed_keys={"RHAISTRAT-1"})
+        assert data["summary"] == {
+            "total": 2, "pass": 0, "fail": 1, "incomplete": 1, "error": 0,
+        }
+        by_key = {i["key"]: i for i in data["issues"]}
+        assert by_key["RHAISTRAT-1"]["observed_only"] is True
+        assert by_key["RHAISTRAT-1"]["result"] == "incomplete"
+        assert by_key["RHAISTRAT-2"]["observed_only"] is False
+        assert by_key["RHAISTRAT-2"]["result"] == "fail"
+
+    def test_run_data_carries_checklist_marker(self):
+        config = load_config()
+        data = build_run_data({}, config, dry_run=True, mode="batch")
+        marker = data["checklist"]
+        assert marker["active_checks"] == list(ACTIVE_CHECK_NAMES)
+        assert len(marker["version"]) == 8
+
+
+class TestObservationOnlyComment:
+    def test_incomplete_header_and_no_label(self):
+        issue = {"key": "RHAISTRAT-1", "fields": {}}
+        results = [CheckResult(
+            "has_target_version", False, "Missing fields: Target Version")]
+        md = build_gate_comment(
+            issue, results, "fail",
+            {"gate_pass": "rp-qg1-pass", "gate_fail": "rp-qg1-fail"},
+            observed_only=True)
+        assert "— INCOMPLETE" in md
+        assert "1 check(s) not yet satisfied." in md
+        assert "Label applied: none" in md
+        assert "rp-qg1-fail" not in md
+
+    def test_legacy_plus_blank_target_version_has_two_na(self):
+        """Legacy exempt from sign-off AND blank TV -> two N/A items."""
+        checks = instantiate_checks(load_config()["checks"]["hard_checks"])
+        issue = {"key": "AIPCC-1", "fields": {
+            "customfield_10469": {"accountId": "pm"},
+            "assignee": {"accountId": "eng"},
+            "customfield_10851": {"value": "GA"},
+            "customfield_10665": {"value": "No"},
+            "labels": [],
+        }}
+        results = evaluate_issue(issue, checks)
+        score = compute_fpdor_score(results)
+        assert score["na_count"] == 2
+        assert score["fail_count"] == 1
+        tv = [r for r in results if r.name == "has_target_version"][0]
+        assert not tv.passed
+
+
+class TestMainObservationSeam:
+    """Guard the merge seam: main() must pass observed_only through."""
+
+    def test_main_passes_observed_only_flag(self, monkeypatch):
+        config = load_config()
+        config["jql"]["observation_only_when_no_target_version"] = True
+        issue = {
+            "key": "RHAISTRAT-1",
+            "fields": {"labels": [], "customfield_10855": []},
+        }
+        captured = {}
+
+        monkeypatch.setattr(qg, "load_config", lambda *a, **k: config)
+        monkeypatch.setattr(qg, "validate_active_checks", lambda *a, **k: None)
+        monkeypatch.setattr(qg, "require_env", lambda: ("s", "u", "t"))
+        monkeypatch.setattr(qg, "verify_credentials", lambda *a, **k: None)
+        monkeypatch.setattr(qg, "discover_issues", lambda *a, **k: [issue])
+        monkeypatch.setattr(
+            qg, "evaluate_issue",
+            lambda *a, **k: [CheckResult("has_target_version", False, "missing")])
+        monkeypatch.setattr(qg, "print_summary", lambda *a, **k: None)
+        monkeypatch.setattr(qg, "write_artifacts", lambda *a, **k: "unused")
+        monkeypatch.setattr(
+            qg, "should_suppress_gate_write", lambda *a, **k: False)
+
+        def fake_write(*_a, **kwargs):
+            captured.update(kwargs)
+            return "skipped"
+
+        monkeypatch.setattr(qg, "write_issue_gate_result", fake_write)
+
+        qg.main([])
+
+        assert captured.get("observed_only") is True

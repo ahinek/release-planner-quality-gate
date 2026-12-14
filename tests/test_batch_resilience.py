@@ -414,3 +414,85 @@ class TestObservationOnly:
             issue, results, "fail", LABEL_CONFIG, observed_only=True)
         assert "observation only" in body
         assert "rp-qg1-fail" not in body
+
+
+class TestObservationOnlyLabelCleanup:
+    """A stale pass/fail label contradicts an observation-only comment."""
+
+    def _issue(self, labels):
+        return {"key": "RHAISTRAT-1", "fields": {"labels": labels}}
+
+    def _results(self):
+        return [CheckResult(
+            "has_target_version", False, "Missing fields: Target Version")]
+
+    def test_removes_stale_gate_labels(self, monkeypatch):
+        removed = []
+        monkeypatch.setattr(
+            "scripts.jira_utils.get_comments", lambda *_a, **_k: [])
+        monkeypatch.setattr(
+            quality_gate, "compute_result_fingerprint",
+            lambda *_a, **_k: "abcd1234abcd1234")
+        monkeypatch.setattr(
+            quality_gate, "remove_labels",
+            lambda _s, _u, _t, _k, labels: removed.extend(labels))
+        monkeypatch.setattr(
+            quality_gate, "post_gate_comment", lambda *_a, **_k: None)
+
+        outcome = write_issue_gate_result(
+            "s", "u", "t", self._issue(["rp-qg1-fail", "other"]),
+            self._results(), LABEL_CONFIG, observed_only=True)
+
+        assert outcome == "written"
+        assert removed == ["rp-qg1-fail"]
+
+    def test_matching_fingerprint_with_stale_label_still_cleans_up(
+            self, monkeypatch):
+        removed = []
+        monkeypatch.setattr(
+            "scripts.jira_utils.get_comments", lambda *_a, **_k: [])
+        monkeypatch.setattr(
+            quality_gate, "compute_result_fingerprint",
+            lambda *_a, **_k: "abcd1234abcd1234")
+        monkeypatch.setattr(
+            quality_gate, "_find_gate_comment",
+            lambda *_a, **k: ("1", "QG1-FP: abcd1234abcd1234"))
+        monkeypatch.setattr(
+            quality_gate, "remove_labels",
+            lambda _s, _u, _t, _k, labels: removed.extend(labels))
+        posted = {"n": 0}
+        monkeypatch.setattr(
+            quality_gate, "post_gate_comment",
+            lambda *_a, **_k: posted.__setitem__("n", posted["n"] + 1))
+
+        outcome = write_issue_gate_result(
+            "s", "u", "t", self._issue(["rp-qg1-pass"]),
+            self._results(), LABEL_CONFIG, observed_only=True)
+
+        assert outcome == "written"
+        assert removed == ["rp-qg1-pass"]
+        assert posted["n"] == 1
+
+    def test_matching_fingerprint_and_no_gate_label_skips(self, monkeypatch):
+        monkeypatch.setattr(
+            "scripts.jira_utils.get_comments", lambda *_a, **_k: [])
+        monkeypatch.setattr(
+            quality_gate, "compute_result_fingerprint",
+            lambda *_a, **_k: "abcd1234abcd1234")
+        monkeypatch.setattr(
+            quality_gate, "_find_gate_comment",
+            lambda *_a, **k: ("1", "QG1-FP: abcd1234abcd1234"))
+        monkeypatch.setattr(
+            quality_gate, "remove_labels",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("no label to remove")))
+        monkeypatch.setattr(
+            quality_gate, "post_gate_comment",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("nothing changed")))
+
+        outcome = write_issue_gate_result(
+            "s", "u", "t", self._issue(["other"]),
+            self._results(), LABEL_CONFIG, observed_only=True)
+
+        assert outcome == "skipped"

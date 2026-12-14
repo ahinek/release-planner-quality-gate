@@ -236,9 +236,8 @@ def discover_issues(config, server, user, token, issue_key=None, limit=None,
     jql = build_jql(config, project_filter=project_filter)
     issues = search_issues(server, user, token, jql, fields=fields)
     if limit is not None and len(issues) > limit:
-        print(
-            f"Limiting run to {limit} of {len(issues)} discovered issue(s).",
-            file=sys.stderr,
+        _eprint(
+            f"Limiting run to {limit} of {len(issues)} discovered issue(s)."
         )
         issues = issues[:limit]
     return issues
@@ -278,13 +277,13 @@ def enrich_issues_with_child_epics(issues, config, server, user, token):
         # 4xx (except rate-limit) are client/config bugs and must propagate.
         if exc.code < 500 and exc.code != 429:
             raise
-        print(f"Child Epic lookup failed: {exc}", file=sys.stderr)
+        _eprint(f"Child Epic lookup failed: {exc}")
         for issue in issues:
             issue[CHILD_EPICS_ATTR] = None
         return False
     except urllib.error.URLError as exc:
         # Network / DNS / connection failures after retries.
-        print(f"Child Epic lookup failed: {exc}", file=sys.stderr)
+        _eprint(f"Child Epic lookup failed: {exc}")
         for issue in issues:
             issue[CHILD_EPICS_ATTR] = None
         return False
@@ -718,10 +717,9 @@ def post_gate_comment(server, user, token, issue_key, comment_md,
         except urllib.error.HTTPError as e:
             if e.code not in (400, 403):
                 raise
-            print(
+            _eprint(
                 f"  {issue_key}: cannot edit comment {existing_id} "
-                f"(HTTP {e.code}); posting a new comment instead",
-                file=sys.stderr,
+                f"(HTTP {e.code}); posting a new comment instead"
             )
             add_comment(server, user, token, issue_key, comment_adf)
     else:
@@ -775,9 +773,19 @@ def write_issue_gate_result(server, user, token, issue, results, label_config,
     own_id, own_text = _find_gate_comment(
         server, user, token, key, owned_by_self=True, comments=comments)
     existing_fp = extract_fingerprint(own_text)
+    gate_labels = [
+        label for label in (label_config["gate_pass"], label_config["gate_fail"])
+        if label in current_labels
+    ]
     if observed_only:
-        if existing_fp and existing_fp.lower() == new_fp.lower():
+        # Observation-only issues carry no readiness verdict, so a stale
+        # pass/fail label contradicts the comment. Clear it, and only skip
+        # once the fingerprint matches and no gate label remains.
+        if existing_fp and existing_fp.lower() == new_fp.lower() \
+                and not gate_labels:
             return "skipped"
+        if gate_labels:
+            remove_labels(server, user, token, key, gate_labels)
     elif should_skip_jira_write(
             existing_fp, new_fp, current_labels, verdict, label_config):
         return "skipped"
@@ -802,16 +810,35 @@ def should_skip_jira_write(existing_fingerprint, new_fingerprint,
     return labels_match_verdict(current_labels, verdict, label_config)
 
 
-def build_run_data(results_by_issue, config, dry_run, mode, issue_key=None):
-    """Build the run-data.json structure."""
+def _checklist_marker(config):
+    """Identify which checklist produced a run, for archive continuity."""
+    checks_cfg = ((config or {}).get("checks") or {}).get("hard_checks") or []
+    return {
+        "version": compute_checks_version(checks_cfg),
+        "active_checks": [c.get("name") for c in checks_cfg],
+    }
+
+
+def build_run_data(results_by_issue, config, dry_run, mode, issue_key=None,
+                   observed_keys=None):
+    """Build the run-data.json structure.
+
+    Observation-only issues (no Target Version) are reported as
+    ``incomplete`` rather than ``fail``: they were never judged on readiness.
+    """
+    observed_keys = observed_keys or set()
     issues_data = []
     pass_count = 0
     fail_count = 0
     error_count = 0
+    incomplete_count = 0
 
     for key, results in results_by_issue.items():
         verdict = compute_verdict(results)
-        if verdict == "pass":
+        observed = key in observed_keys
+        if observed:
+            incomplete_count += 1
+        elif verdict == "pass":
             pass_count += 1
         elif verdict == "error":
             error_count += 1
@@ -820,6 +847,8 @@ def build_run_data(results_by_issue, config, dry_run, mode, issue_key=None):
         issues_data.append({
             "key": key,
             "verdict": verdict,
+            "result": "incomplete" if observed else verdict,
+            "observed_only": observed,
             "fpdor": compute_fpdor_score(results),
             "checks": {
                 r.name: {
@@ -841,8 +870,10 @@ def build_run_data(results_by_issue, config, dry_run, mode, issue_key=None):
             "total": len(results_by_issue),
             "pass": pass_count,
             "fail": fail_count,
+            "incomplete": incomplete_count,
             "error": error_count,
         },
+        "checklist": _checklist_marker(config),
         "issues": issues_data,
     }
     if issue_key:
@@ -860,8 +891,9 @@ def write_artifacts(run_data):
     return path
 
 
-def print_summary(results_by_issue):
+def print_summary(results_by_issue, observed_keys=None):
     """Print a human-readable summary table."""
+    observed_keys = observed_keys or set()
     print(f"\n{'='*70}")
     print(f"{'Key':<20} {'Verdict':<10} {'Details'}")
     print(f"{'-'*70}")
@@ -877,20 +909,24 @@ def print_summary(results_by_issue):
             details = "all applicable checks passed"
         else:
             details = "all checks passed"
-        status = {"pass": "PASS", "fail": "FAIL", "error": "ERROR"}.get(
-            verdict, verdict.upper())
+        if key in observed_keys:
+            status = "INCOMPLETE"
+        else:
+            status = {"pass": "PASS", "fail": "FAIL", "error": "ERROR"}.get(
+                verdict, verdict.upper())
         print(f"{key:<20} {status:<10} {details}")
 
     total = len(results_by_issue)
-    passed = sum(1 for r in results_by_issue.values()
-                 if compute_verdict(r) == "pass")
-    errored = sum(1 for r in results_by_issue.values()
-                  if compute_verdict(r) == "error")
-    failed = total - passed - errored
+    passed = sum(1 for k, r in results_by_issue.items()
+                 if k not in observed_keys and compute_verdict(r) == "pass")
+    errored = sum(1 for k, r in results_by_issue.items()
+                  if k not in observed_keys and compute_verdict(r) == "error")
+    incomplete = sum(1 for k in results_by_issue if k in observed_keys)
+    failed = total - passed - errored - incomplete
     print(f"{'-'*70}")
     print(
         f"Total: {total}  |  Pass: {passed}  |  Fail: {failed}"
-        f"  |  Error: {errored}"
+        f"  |  Incomplete: {incomplete}  |  Error: {errored}"
     )
     print(f"{'='*70}\n")
 
@@ -977,8 +1013,7 @@ def main(argv=None):
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
     if args.issue and args.limit:
-        print("Note: --limit is ignored when --issue is given.",
-              file=sys.stderr)
+        _eprint("Note: --limit is ignored when --issue is given.")
 
     config = load_config(args.config)
     validate_active_checks(config)
@@ -1002,31 +1037,28 @@ def main(argv=None):
         run_data = build_run_data({}, config, args.dry_run, mode, args.issue)
         write_artifacts(run_data)
         if args.issue:
-            print(
+            _eprint(
                 f"ISSUE NOT FOUND: {args.issue} is not visible to these "
-                f"credentials (or does not exist).",
-                file=sys.stderr,
+                f"credentials (or does not exist)."
             )
             sys.exit(5)
         versions = resolve_discovery_target_versions(config)
         if versions:
-            print(
+            _eprint(
                 "ANOMALY: discovery returned 0 issues while the release "
                 f"calendar resolves {len(versions)} target version(s) "
                 "(e.g. "
                 f"{versions[0]}). Either the credentials lost visibility "
                 "(Jira serves anonymous search results as HTTP 200 with "
                 "zero rows) or Jira search is degraded — this should not "
-                "happen with a live calendar.",
-                file=sys.stderr,
+                "happen with a live calendar."
             )
             sys.exit(3)
-        print(
+        _eprint(
             "CALENDAR EXPIRED: the release calendar resolved no target "
             "versions, so discovery fail-closed to the never-match "
             "sentinel and matched nothing. Update "
-            "config/release-calendar.json with the next cycle's events.",
-            file=sys.stderr,
+            "config/release-calendar.json with the next cycle's events."
         )
         sys.exit(4)
 
@@ -1043,15 +1075,20 @@ def main(argv=None):
     # Emit artifacts before the summary print and the gate label/comment
     # writes so CI still gets run-data.json even if a later output or
     # write crashes the process.
+    observed_keys = {
+        issue["key"] for issue in issues
+        if is_observation_only(issue, config)
+    }
     run_data = build_run_data(
-        results_by_issue, config, args.dry_run, mode, args.issue)
+        results_by_issue, config, args.dry_run, mode, args.issue,
+        observed_keys=observed_keys)
     artifact_path = write_artifacts(run_data)
 
     # The summary print is the job's largest output burst. Keep a failed
     # stdout from aborting the run before gate labels are applied.
     try:
         print(f"Artifacts written to {artifact_path}")
-        print_summary(results_by_issue)
+        print_summary(results_by_issue, observed_keys)
         sys.stdout.flush()
     except (OSError, ValueError) as exc:
         _eprint(
@@ -1088,22 +1125,23 @@ def main(argv=None):
                     server, user, token, issue, results, label_config,
                     checks_version=checks_version,
                     observed_only=observed_only)
+                status = "INCOMPLETE" if observed_only else verdict.upper()
                 if outcome == "skipped":
-                    print(f"  {key}: {verdict.upper()}"
+                    print(f"  {key}: {status}"
                           f" (unchanged, skip write)")
                 elif observed_only:
-                    print(f"  {key}: {verdict.upper()}"
+                    print(f"  {key}: {status}"
                           f" → comment applied (observation only, no label)")
                 else:
-                    print(f"  {key}: {verdict.upper()}"
+                    print(f"  {key}: {status}"
                           f" → label + comment applied")
             except Exception as exc:
                 _eprint(f"  {key}: Jira write failed: {exc}")
     else:
         for key, results in results_by_issue.items():
             verdict = compute_verdict(results)
-            print(f"  {key}: {verdict.upper()}"
-                  f" (dry-run, no Jira writes)")
+            status = "INCOMPLETE" if key in observed_keys else verdict.upper()
+            print(f"  {key}: {status} (dry-run, no Jira writes)")
 
 
 if __name__ == "__main__":

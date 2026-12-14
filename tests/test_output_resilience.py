@@ -220,7 +220,7 @@ class TestSummaryPrintDoesNotAbortRun:
             order.append("artifacts")
             return "/tmp/artifacts/run-data.json"
 
-        def fake_print_summary(_results):
+        def fake_print_summary(_results, _observed_keys=None):
             order.append("summary")
 
         with patch.object(qg, "verify_credentials"), patch.object(
@@ -273,7 +273,7 @@ class TestPersistentStreamFailure:
         cfg = _write_config(tmp_path)
         flaky = _BrokenStream(io.StringIO())
 
-        def break_and_raise(_results):
+        def break_and_raise(_results, _observed_keys=None):
             flaky.broken = True  # stdout stays broken from here on
             raise BlockingIOError(
                 11, "write could not complete without blocking"

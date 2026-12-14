@@ -4,7 +4,7 @@
 # pointing at a release whose code freeze is still in the future (bare 3.*
 # names from config/release-calendar.json), plus Features with a blank Target
 # Version so the missing field can be reported. Human sign-off is a hard check
-# for every in-scope Feature — not a discovery filter.
+# for AI First Features — not a discovery filter.
 jql:
   # Features remain in RHAISTRAT; engineering Epics and below may live in
   # other projects and are not inspected by QG1.
@@ -73,14 +73,13 @@ checks:
       fields:
         - assignee             # Assignee (Delivery Owner)
 
-    # Required for every in-scope Feature, regardless of source. The label
-    # attests to requirements clarity, risks/assumptions, architectural
-    # alignment, acceptance criteria, components/cross-team impacts, and
-    # authorization to create Epics. QG1 does not inspect child Epics.
     # Required for AI First Features (anything carrying a strat-creator-*
     # label). Legacy Features evaluate N/A: they never carried this label,
     # and requiring it retroactively would fail Features whose owners
-    # changed nothing.
+    # changed nothing. The label attests to requirements clarity,
+    # risks/assumptions, architectural alignment, acceptance criteria,
+    # components/cross-team impacts, and authorization to create Epics.
+    # QG1 does not inspect child Epics.
     - name: has_sign_off
       type: label_present
       ai_first_only: true

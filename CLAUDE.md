@@ -14,7 +14,7 @@ seven-item Definition of Ready checklist.
    component required)
 7. Fix Version (`fixVersions`)
 
-Feature Human Signoff is required for all sources. The label authorizes Epic
+Feature Human Signoff is required for AI First Features and N/A for Legacy Features. The label authorizes Epic
 Creator and attests to the underlying readiness confirmations. QG1 does not
 inspect child Epics.
 

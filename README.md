@@ -134,10 +134,11 @@ external GitLab `qg1-batch` runner, currently documented as running daily at
 
 ## Gate results
 
-- All seven checks must pass for `rp-qg1-pass`.
+- All seven checks must pass for `rp-qg1-pass` (N/A items count as pass).
 - Any active failure applies `rp-qg1-fail`.
 - Comments and artifacts show `Score: X/7`.
-- Labels are swapped atomically.
+- Gate labels are swapped with two sequential writes (add then remove), not
+  atomically.
 - Unchanged bot-authored comments are skipped via the `QG1-FP` fingerprint.
 - The fingerprint includes a hash of the active check configuration, so a
   checklist change forces revalidation.

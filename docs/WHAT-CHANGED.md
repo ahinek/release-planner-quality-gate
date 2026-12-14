@@ -77,9 +77,9 @@ Two things people will notice are gone, and neither was ever a hard check:
 - **Source (RFP vs. SDLC).** No longer tracked as a criterion — roughly 98% of
   features now arrive through the tooling, so the distinction stopped carrying
   information.
-- **"Does the sign-off label exist?"** The label is still required, but nobody
-  checks for it separately: applying it is how the Assignee records that
-  signoff happened.
+- **"Does the sign-off label exist?"** The label is still an active check, but
+  you don't tick a separate box for it: applying the label is how the Assignee
+  records that signoff happened.
 
 ## How the flow works now
 
@@ -137,8 +137,8 @@ the Feature is planned.
 
 ## Rollout
 
-The first run after this change is large (~476 Features, roughly 1.5–2k Jira
-calls), so stage it:
+The first run after this change is large (~1,339 in-scope issues, roughly
+2.7k–3.6k Jira calls), so stage it:
 
 ```bash
 python -m scripts.quality_gate --dry-run                # evaluate, write nothing
