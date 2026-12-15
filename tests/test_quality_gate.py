@@ -254,7 +254,7 @@ class TestLoadConfig:
     def test_load_pipeline_settings(self):
         config = load_config()
         scopes = config["jql"]["scopes"]
-        assert {"project": "RHAISTRAT", "issuetypes": ["Feature", "Initiative"]} in scopes
+        assert {"project": "RHAISTRAT", "issuetypes": ["Feature"]} in scopes
         assert {"project": "AIPCC", "issuetypes": ["Feature"]} in scopes
         assert config["jql"].get("required_labels") in ([], None)
         assert "Cancelled" in config["jql"]["excluded_statuses"]

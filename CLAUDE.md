@@ -1,6 +1,6 @@
 # Release Planner Quality Gate
 
-QG1 validates planning Features and RHAISTRAT Initiatives against a fixed
+QG1 validates planning Features against a fixed
 seven-item Definition of Ready checklist.
 
 ## Active checklist
@@ -36,7 +36,7 @@ artifacts. QG1 no longer invokes Claude or any RICE skill.
 Discovery population:
 
 ```text
-(RHAISTRAT Feature/Initiative) OR (AIPCC Feature)
+(RHAISTRAT Feature) OR (AIPCC Feature)
 ```
 
 Target Versions come from future code-freeze events in

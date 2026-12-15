@@ -6,11 +6,12 @@
 # Version so the missing field can be reported. Human sign-off is a hard check
 # for AI First Features — not a discovery filter.
 jql:
-  # Features remain in RHAISTRAT; engineering Epics and below may live in
-  # other projects and are not inspected by QG1.
+  # Features only. Initiatives are a rollup of Features and are deliberately
+  # out of scope; engineering Epics and below may live in other projects and
+  # are not inspected by QG1 either.
   scopes:
     - project: RHAISTRAT
-      issuetypes: [Feature, Initiative]
+      issuetypes: [Feature]
     - project: AIPCC
       issuetypes: [Feature]
   required_labels: []

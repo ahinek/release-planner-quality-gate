@@ -63,7 +63,7 @@ QG1 execution path. Existing `rp-qg1-auto-rice` labels are left untouched.
 QG1 discovers candidates with:
 
 ```text
-((project = RHAISTRAT AND issuetype in (Feature, Initiative))
+((project = RHAISTRAT AND issuetype = Feature))
  OR (project = AIPCC AND issuetype = Feature))
 ```
 
